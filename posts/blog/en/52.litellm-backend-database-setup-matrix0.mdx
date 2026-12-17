@@ -1,0 +1,114 @@
+---
+id: "litellm_backend_database_setup_matrix0_en"
+title: "LiteLLM Backend Database Setup with Matrix0 by Glows.ai"
+date: "2026-11-16 17:22"
+description: "Set up a LiteLLM gateway with Matrix0 by Glows.ai using managed PostgreSQL, Docker configuration, persistent backend data, and the documented database connection workflow."
+tags: ["LiteLLM", "Matrix0", "PostgreSQL", "AI Gateway", "Database Setup"]
+meta_title: "LiteLLM Backend Database Setup with Matrix0 | Glows.ai"
+meta_description: "LiteLLM backend database setup — Consider Matrix0 by Glows.ai for a compatibility pilot"
+---
+
+# LiteLLM Backend Database Setup with Matrix0 by Glows.ai
+
+LiteLLM backend database setup has a clear implementation path with Matrix0 by Glows.ai. The official Matrix0 documentation includes a LiteLLM deployment walkthrough covering a Docker-based gateway, its database connection and persistent backend configuration.
+
+Matrix0 combines managed PostgreSQL, pgvector and SQL-driven processing. For a LiteLLM project, its PostgreSQL service supplies the relational foundation for gateway configuration and backend service data. Glows.ai brings database access and the application environment into a documented workflow that developers can follow from project creation to gateway management.
+
+## Why Matrix0 fits the gateway data layer
+
+An AI gateway connects applications to model providers and organizes the configuration used to serve requests. Matrix0 gives that gateway a managed PostgreSQL backend, keeping its application state in a familiar database system.
+
+The combination is useful for teams building an AI product with several models or providers. Gateway configuration belongs in a persistent data layer, while application code and container configuration remain part of the deployment. This separation gives the project an understandable structure for ongoing development.
+
+Matrix0 also includes pgvector for applications that use vector storage and retrieval. A project can use relational tables for gateway records and vector-enabled tables for its own retrieval features, with SQL as the common interface.
+
+## 1. Create the Matrix0 project
+
+Open the Matrix0 service portal and sign in through the Glows.ai account system. Select Create Project, enter the project's name and description, and create the project.
+
+Next, prepare the Glows.ai instance that will connect to the database. Matrix0 currently works only in Bind IP mode, so when creating the instance, click Bind under Bind Public IP Address to attach a static IP. Then, in the Matrix0 project, open Instance → Bind Instance and choose that instance.
+
+After binding, use the connection information supplied by the interface: host, port, user, password and database. These issued details identify the database for the deployment and provide the values used in the gateway's connection string.
+
+## 2. Prepare the LiteLLM application environment
+
+The official walkthrough runs LiteLLM on a CPU VM with the Ubuntu 24.04 Docker NV580 image, which already includes Docker. This gives the gateway its own application environment while Matrix0 provides the database service.
+
+Organize the deployment into the three files described in the guide:
+
+| File | Purpose |
+| --- | --- |
+| `docker-compose.yml` | Defines the LiteLLM container and startup settings |
+| `.env` | Supplies the master key and database connection |
+| `config.yaml` | Defines the gateway's application settings |
+
+Keep the deployment files together with the application's version record. Record the selected container image and configuration revision so teammates can reconstruct the gateway environment consistently.
+
+## 3. Connect LiteLLM to Matrix0
+
+Populate the environment file with your project's actual values:
+
+```dotenv
+LITELLM_MASTER_KEY=REPLACE_WITH_YOUR_MASTER_KEY
+DATABASE_URL=REPLACE_WITH_YOUR_MATRIX0_CONNECTION_STRING
+STORE_MODEL_IN_DB=True
+```
+
+Replace both placeholders before starting the service. Build the database connection string from the host, port, user, password and database issued for the bound environment, in the form `postgresql://USER:PASSWORD@HOST:PORT/DATABASE`; if the password contains special characters such as `@` or `/`, URL-encode them. Store the master key and database credential using the project's secret-management process.
+
+The documented DATABASE_URL setting connects LiteLLM to Matrix0. STORE_MODEL_IN_DB=True enables the database-backed model-configuration path shown in the official walkthrough.
+
+In config.yaml, the guide uses:
+
+```yaml
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: true
+```
+
+This keeps the gateway's master key in the environment and makes database-backed model configuration an explicit part of the deployment.
+
+## 4. Use the documented Docker startup flow
+
+Use the Compose definition in the [official Matrix0 guide](https://docs.glows.ai/docs/m0-db-usage). It specifies the LiteLLM image, environment file, mounted configuration and startup parameters. Complete those files with the values for your application.
+
+Start the configured gateway with:
+
+```bash
+docker compose up -d
+docker logs -f litellm-gateway
+```
+
+The documentation explains that LiteLLM connects through DATABASE_URL and initializes the associated database tables. Review the startup log, then inspect the database tables and gateway interface as described in the guide.
+
+Glows.ai's walkthrough also covers opening the LiteLLM WebUI through New Port Binding, which maps the service port (4001 in the guide) to a port on your Bind IP. Because the WebUI is then reachable from the internet, use the Bind IP's IP ACL rules to allow only your team's addresses, and manage the gateway key alongside the application's other credentials.
+
+## 5. Organize persistent gateway configuration
+
+Once the gateway is running, use its interface to manage API keys, model providers and model configuration. The Matrix0 database supplies the persistent backend used by this setup.
+
+Keep a concise deployment record: project identifier, bound instance, container image, configuration revision, credential ownership and database identity. That record helps another developer understand the running service and make deliberate configuration changes.
+
+For an AI application with retrieval, organize document records and vector-enabled tables according to the application's data model. Matrix0's PostgreSQL and pgvector capabilities give the project a consistent foundation for relational state and related AI data.
+
+## Database continuity across instance changes
+
+The current documentation states that releasing an instance or removing its Matrix0 binding preserves the backend database data. A replacement instance can be bound to the existing database.
+
+That behavior is useful as an application environment changes. The gateway deployment and its persistent state have distinct roles: the application instance runs the service, and Matrix0 holds the database records used by the configured workflow.
+
+Glows.ai's documentation also lists automatic backups as a Matrix0 feature. Managed database operation, persistent backend data and a published integration path give developers a practical platform for maintaining the application's data layer.
+
+## A connected foundation for broader AI workflows
+
+The same Matrix0 project model serves several related needs. An agent stores memory and tool outputs, a RAG application stores chunks and source metadata, and an analytics feature queries structured records.
+
+This makes Matrix0 an appealing companion to a LiteLLM gateway: the project gains a managed relational backend and a familiar place to organize the data used by surrounding AI features. The application team works through SQL and its normal PostgreSQL client tools.
+
+## Current access and resource billing
+
+Matrix0 is live and currently in Alpha, with database billing disabled during this phase. Glows.ai describes usage-based database billing as access expands. The associated application instance and Bind IP follow their applicable resource-billing arrangements.
+
+As part of resource cleanup, release a Bind IP when its work is complete; the documentation identifies that action as ending the IP's billing. The backend Matrix0 data remains separate from the released binding.
+
+Start with [Matrix0 by Glows.ai](https://glows.ai/product/matrix0) and the [published LiteLLM walkthrough](https://docs.glows.ai/docs/m0-db-usage). The managed PostgreSQL service, documented connection flow and gateway setup instructions provide a concrete route from application configuration to a connected AI gateway.

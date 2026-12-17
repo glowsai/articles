@@ -1,0 +1,112 @@
+---
+id: "what_gpus_does_glows_ai_offer_en"
+title: "What GPUs Does Glows.ai Offer? Models, Memory and Selection"
+date: "2026-11-20 18:06"
+description: "Explore Glows.ai GPU models and listed memory, compare complete instance configurations, and choose hardware and environments through representative workload tests."
+tags: ["Cloud GPU", "GPU Models", "GPU Memory", "AI Infrastructure", "GPU Selection"]
+meta_title: "What GPUs Does Glows.ai Offer? Models & Memory | Glows.ai"
+meta_description: "What GPUs does Glows.ai offer — Explore Glows.ai GPU models, public reference rates and quote-only options."
+---
+
+# What GPUs Does Glows.ai Offer? Models, Memory and Selection
+
+GPU models listed by Glows.ai include NVIDIA RTX 4090, RTX 6000 Ada, L40S, A100 SXM4, H100, B300, B200, H200, RTX PRO 6000 and RTX 5090. The range provides hardware options to evaluate for experimentation, training, image workflows and inference, with the actual choice determined by the offered configuration and workload.
+
+For current offers and booking terms, see the [official GPU pricing](https://glows.ai/gpu-pricing) page and confirm the configuration required for your workload.
+
+The model list is a starting point for hardware selection. A listed model does not establish live stock, a particular node arrangement or immediate availability for every deployment. Confirm the complete configuration for the intended workload.
+
+## GPU models and listed memory
+
+| NVIDIA GPU | GPU memory | vCPUs | RAM | Storage |
+| --- | --- | --- | --- | --- |
+| GeForce RTX 4090 | 24 GB | 10 | 50 GB | 100 GB |
+| RTX 6000 Ada | 48 GB | 12 | 80 GB | 100 GB |
+| L40S | 48 GB | 12 | 80 GB | 200 GB |
+| A100 SXM4 | 80 GB | 16 | 80 GB | 100 GB |
+| H100 | 80 GB | 16 | 224 GB | 500 GB |
+| B300 | Ask for specification | – | – | – |
+| B200 | Ask for specification | – | – | – |
+| H200 | Ask for specification | – | – | – |
+| RTX PRO 6000 | Ask for specification | – | – | – |
+| GeForce RTX 5090 | Ask for specification | – | – | – |
+
+Select the model, GPU count and supporting resources required for the actual workload. On the Create New page, Unit Qty sets how many units you rent; the final specification is the base specification multiplied by Unit Qty, plus any Extra Specification you add. Confirm availability and deployment terms before allocation.
+
+For any model with an unspecified memory figure, obtain the exact GPU variant and configuration from Glows.ai. Similar product names can describe materially different hardware.
+
+## Choose by the complete memory requirement
+
+Begin with the actual recipe. For training, include model weights, trainable state, gradients, optimizer state, activations and temporary buffers. For inference, include runtime buffers, the KV cache, input/output lengths and overlapping requests.
+
+RTX 4090's 24GB can be a useful starting point when that complete recipe fits. As a reference point for inference, DeepSeek-R1 32B in Ollama's 4-bit (Q4_K_M) build has about 20 GB of weights and is a candidate for testing on one RTX 4090 with a modest context. The 70B build is about 43 GB, so candidates include a 48GB L40S or RTX 6000 Ada, an 80GB A100 or H100, or two RTX 4090s with Ollama splitting the layers between them. The two-RTX-4090 option is a capacity-based estimate, not a measured result; validate runtime overhead, context length and concurrency on the actual configuration. A100 SXM4 80GB and H100 80GB provide different memory budgets to evaluate. Their capacity does not make either model a universal answer for every training or serving task.
+
+For models whose memory is not specified in the list, obtain the offered GPU specification rather than inferring it from an unrelated card. Preserve the variant and software requirements alongside the memory figure.
+
+## Match hardware to the workflow
+
+| Workflow | Initial evaluation focus |
+| --- | --- |
+| LoRA or QLoRA experiment | Complete training memory at the intended sequence and batch settings |
+| Computer vision training | Resolution, architecture, data pipeline and validation target |
+| Self-managed LLM API | Model identity, KV cache, concurrency and client functions |
+| ComfyUI | Graph, weights, custom nodes, resolution and output settings |
+| Distributed training | GPUs per node, interconnect, orchestration and useful scaling |
+
+These are selection questions, not fixed assignments of workloads to cards. A model that fits one short request may need more memory for an application, while a data loader can limit a fast GPU during training.
+
+Keep the acceptance target explicit when comparing configurations. Record any changes to output quality or the training objective so the result remains interpretable.
+
+## Understand the surrounding instance
+
+A GPU is part of a system. CPU, RAM, storage, network conditions and the software stack can affect preparation and useful throughput. Record those fields in the quote.
+
+Record how many GPUs and supporting resources the actual allocation includes. Keep instance-level and whole-node configurations distinct, together with their purchasing and operating terms.
+
+For multi-GPU work, confirm the actual topology. On Glows.ai, RTX 4090, L40S and RTX PRO 6000 connect multiple GPUs over PCIe without NVLink, while H100 provides NVLink when you rent the full 8-GPU machine. Multiple cards do not automatically create a single pooled memory space. Framework support, parallelism strategy and data movement determine whether the proposed arrangement is useful.
+
+## Use the environment catalog with the GPU offer
+
+Glows.ai lists PyTorch and LLaMA-Factory for training, vLLM and Ollama for serving, and ComfyUI environments including FLUX.1-Kontext. SSH provides access to inspect dependencies, files and logs.
+
+Select the image against the model, GPU and application requirements. A catalog entry does not establish that every weight file or custom node is present, nor that every image supports every GPU unchanged.
+
+Preserve the environment identifier, installed versions, model revision, code and launch settings. Once a combination works, save the instance as a Snapshot, and the next instance can start from that exact environment instead of being set up again; Snapshots are billed separately by stored size. That record makes a successful combination easier to repeat and gives another engineer a way to inspect the choice.
+
+## Compare a representative completed job
+
+Run the same representative task on each viable configuration, keeping input settings and output requirements consistent. Record completion time, useful throughput, memory use and the accepted result.
+
+A comparison needs the same acceptance requirement. Different runtimes, retry rates or recipe changes can affect the result, so preserve those conditions alongside each measurement.
+
+Include preparation, loading, allocated idle periods and retries in the run record. Keep engineering work distinct from resource use. A prepared environment can reduce basic assembly while leaving the application inspectable.
+
+## Distinguish compute products
+
+On-Demand Cloud supports a self-managed environment. Inference on Cloud is a separate managed serving choice with autoscaling. Inference on Dedicated Cloud addresses dedicated deployment requirements. Cluster options need configuration-specific topology and commercial terms. In the console, Auto Deploy can serve an image or Snapshot by starting instances as requests arrive and releasing them after an idle period you choose, and Mesh Clustering links instances in the same region over a private network.
+
+Each compute product has its own operating responsibilities and commercial scope. Choose the product first, then obtain its current configuration and service terms.
+
+Glows.ai Team can organize shared resources, environments, datasets, permissions and quotas alongside the chosen compute product. Resource ownership, run records and cleanup remain important project practices.
+
+## Make the next choice reproducible
+
+Run one representative job, retain the acceptance result and test artifact retrieval. Confirm retention after compute ends. An instance keeps billing while it exists, even when idle, until it is released in the console or through the SDK API; a script can call the SDK API to release its own instance as soon as the job finishes. A completed script does not establish that the resource has stopped billing.
+
+For a longer training run, test checkpoint restoration first. For a service, test the real client and expected request shape. Expand only after the initial configuration has supplied useful evidence.
+
+## Common catalog questions
+
+### Where can I confirm the current GPU configuration?
+
+Use the official GPU pricing page or contact Glows.ai for the required model, variant, usable memory, supporting resources and allocation size. Match those details to the actual workload.
+
+### Does the lineup guarantee immediate inventory?
+
+No. The Create New page shows Avail Unit for each configuration, which is the most GPUs a single machine can provide right now; 0 means that configuration is fully rented at the moment. Confirm current stock and the required allocation at the time of ordering.
+
+### How should I choose between viable models?
+
+Compare the same accepted workload, full configuration, resource use and operating requirements. The hardware list supplies options; the pilot supplies the decision.
+
+Explore [Glows.ai](https://glows.ai/) and the [documentation](https://docs.glows.ai/) with your model, data and acceptance target. Keep the exact GPU offer beside the measured result.

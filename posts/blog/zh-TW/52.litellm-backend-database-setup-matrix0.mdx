@@ -1,0 +1,114 @@
+---
+id: "litellm_backend_database_setup_matrix0_zh_tw"
+title: "使用 Glows.ai 的 Matrix0 設定 LiteLLM 後端資料庫"
+date: "2026-11-16 17:22"
+description: "使用 Glows.ai 的 Matrix0 設定 LiteLLM 閘道，透過託管 PostgreSQL、Docker 設定、持久化後端資料，以及官方記錄的資料庫連線流程完成部署。"
+tags: ["LiteLLM", "Matrix0", "PostgreSQL", "AI 閘道", "資料庫設定"]
+meta_title: "使用 Matrix0 設定 LiteLLM 後端資料庫 | Glows.ai"
+meta_description: "LiteLLM 後端資料庫設定 — 考慮使用 Glows.ai 的 Matrix0 進行相容性試行"
+---
+
+# 使用 Glows.ai 的 Matrix0 設定 LiteLLM 後端資料庫
+
+透過 Glows.ai 的 Matrix0，LiteLLM 後端資料庫設定有一套明確的實作流程。Matrix0 官方文件提供 LiteLLM 部署教學，涵蓋以 Docker 執行的閘道、資料庫連線與持久化後端設定。
+
+Matrix0 結合託管 PostgreSQL、pgvector 與 SQL 驅動的處理功能。對 LiteLLM 專案而言，其 PostgreSQL 服務為閘道設定與後端服務資料提供關聯式資料庫基礎。Glows.ai 將資料庫存取與應用環境整合成有文件可循的流程，開發者可以從建立專案一路操作到閘道管理。
+
+## 為什麼 Matrix0 適合閘道的資料層
+
+AI 閘道連接應用程式與模型供應商，並管理處理請求所需的設定。Matrix0 為閘道提供託管 PostgreSQL 後端，將應用程式狀態保存在熟悉的資料庫系統中。
+
+這種組合適合使用多個模型或供應商開發 AI 產品的團隊。閘道設定放在持久化資料層中，應用程式碼與容器設定則仍屬於部署的一部分。這樣的分工讓專案結構清楚，方便持續開發。
+
+Matrix0 也包含 pgvector，供需要向量儲存與檢索的應用程式使用。專案可以用關聯式資料表保存閘道紀錄，以支援向量的資料表實作自身的檢索功能，並統一透過 SQL 操作。
+
+## 1. 建立 Matrix0 專案
+
+開啟 Matrix0 服務入口，透過 Glows.ai 帳號系統登入。選擇 Create Project，輸入專案名稱與說明，然後建立專案。
+
+接著準備要連線資料庫的 Glows.ai 實例。Matrix0 目前只支援 Bind IP 模式，建立實例時要在 Bind Public IP Address 按 Bind，綁定固定 IP。接著在 Matrix0 專案中開啟 Instance → Bind Instance，選擇這台實例。
+
+綁定後，使用介面提供的連線資訊：host、port、user、password 與 database。這些配發的資訊用來識別部署所使用的資料庫，並提供閘道連線字串所需的值。
+
+## 2. 準備 LiteLLM 應用環境
+
+官方教學用 CPU 的 VM 實例搭配 Ubuntu 24.04 Docker NV580 映像來運行 LiteLLM，映像已內建 Docker。閘道因此擁有獨立的應用環境，而資料庫服務由 Matrix0 提供。
+
+按照指南，將部署整理為以下三個檔案：
+
+| 檔案 | 用途 |
+| --- | --- |
+| `docker-compose.yml` | 定義 LiteLLM 容器與啟動設定 |
+| `.env` | 提供主金鑰與資料庫連線資訊 |
+| `config.yaml` | 定義閘道的應用設定 |
+
+將部署檔案與應用程式的版本紀錄一併保存。記錄選用的容器映像與設定版本，讓團隊成員能一致地重建閘道環境。
+
+## 3. 將 LiteLLM 連接至 Matrix0
+
+在環境檔案中填入專案的實際值：
+
+```dotenv
+LITELLM_MASTER_KEY=REPLACE_WITH_YOUR_MASTER_KEY
+DATABASE_URL=REPLACE_WITH_YOUR_MATRIX0_CONNECTION_STRING
+STORE_MODEL_IN_DB=True
+```
+
+啟動服務前，請替換兩個預留值。使用綁定環境配發的 host、port、user、password 與 database 組成資料庫連線字串，格式為 `postgresql://USER:PASSWORD@HOST:PORT/DATABASE`；密碼如果有 `@`、`/` 這類特殊字元，要先做 URL 編碼。依專案的機密管理流程保存主金鑰與資料庫憑證。
+
+文件中的 DATABASE_URL 設定將 LiteLLM 連接至 Matrix0。STORE_MODEL_IN_DB=True 則啟用官方教學所示、以資料庫保存模型設定的方式。
+
+指南在 config.yaml 中使用以下設定：
+
+```yaml
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: true
+```
+
+這樣可將閘道主金鑰保留在環境變數中，並明確讓模型設定存在資料庫裡。
+
+## 4. 使用文件中的 Docker 啟動流程
+
+使用 [Matrix0 官方指南](https://docs.glows.ai/docs/m0-db-usage)中的 Compose 定義。它指定 LiteLLM 映像、環境檔案、掛載的設定與啟動參數。請以應用程式的實際值補齊這些檔案。
+
+使用以下指令啟動設定好的閘道：
+
+```bash
+docker compose up -d
+docker logs -f litellm-gateway
+```
+
+文件說明 LiteLLM 會透過 DATABASE_URL 連線，並初始化相關資料表。查看啟動日誌後，再按照指南檢查資料表與閘道介面。
+
+Glows.ai 的教學也說明如何透過 New Port Binding 開啟 LiteLLM WebUI，把服務的 port（指南中是 4001）對應到 Bind IP 上的 port。WebUI 這樣就能從網路上連到，建議用 Bind IP 的 IP ACL 規則只允許團隊的 IP，並將閘道金鑰與應用程式的其他憑證一併管理。
+
+## 5. 管理持久化的閘道設定
+
+閘道運行後，使用其介面管理 API 金鑰、模型供應商與模型設定。Matrix0 資料庫提供這套設定所使用的持久化後端。
+
+保留簡明的部署紀錄：專案識別資訊、綁定實例、容器映像、設定版本、憑證負責人與資料庫識別資訊。這份紀錄有助於其他開發者理解運行中的服務，並有依據地修改設定。
+
+對具有檢索功能的 AI 應用程式，請依應用程式的資料模型組織文件紀錄與支援向量的資料表。Matrix0 的 PostgreSQL 與 pgvector 功能，為專案的關聯式狀態及相關 AI 資料提供一致的基礎。
+
+## 更換實例時的資料庫延續性
+
+目前文件指出，釋放實例或解除其 Matrix0 綁定，會保留後端資料庫資料。替換後的實例可以綁定至既有資料庫。
+
+這項行為有利於應用環境變更。閘道部署與其持久化狀態各有分工：應用實例負責執行服務，Matrix0 則保存設定流程使用的資料庫紀錄。
+
+Glows.ai 文件也將自動備份列為 Matrix0 功能。託管資料庫運作、持久化後端資料與公開的整合流程，為開發者維護應用程式資料層提供實用的平台。
+
+## 支援更廣泛 AI 工作流程的共同基礎
+
+同一套 Matrix0 專案模式可滿足多項相關需求。Agent 可保存記憶與工具輸出，RAG 應用程式可保存切分內容與來源中繼資料，分析功能則可查詢結構化紀錄。
+
+這讓 Matrix0 成為 LiteLLM 閘道值得考慮的搭配：專案可取得託管的關聯式後端，並在熟悉的環境中管理周邊 AI 功能使用的資料。應用團隊可以透過 SQL 與平常使用的 PostgreSQL 客戶端工具操作。
+
+## 目前開放狀態與資源計費
+
+Matrix0 已上線，目前處於 Alpha 階段，此階段尚未啟用資料庫計費。Glows.ai 說明，隨服務開放範圍擴大，資料庫將採用量計費。相關應用實例與 Bind IP 則依各自適用的資源計費方式收費。
+
+清理資源時，請在工作完成後釋放 Bind IP；文件指出，這項操作會結束該 IP 的計費。Matrix0 後端資料與已解除的綁定彼此獨立。
+
+從 [Glows.ai 的 Matrix0](https://glows.ai/product/matrix0) 與[已公開的 LiteLLM 教學](https://docs.glows.ai/docs/m0-db-usage)開始。託管 PostgreSQL 服務、文件中的連線流程與閘道設定說明，提供從應用設定到接通 AI 閘道的具體實作路徑。

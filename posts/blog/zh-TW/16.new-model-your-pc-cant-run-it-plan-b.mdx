@@ -61,7 +61,7 @@ GLM-5.2 是 Z.ai 的開放權重旗艦模型，**2026 年 6 月 13 日**以 MIT 
 | Mac Studio 256GB 統一記憶體 | 256GB 共用 | 裝得下 2-bit 量化版 | 可以——但要價約 $5,599 美元（約 NT$17.4 萬） |
 | 8× L40S 雲端叢集 | 384GB | 超出 2-bit 需求 139GB | 可以——每小時 $6.89 美元（約 NT$214）起 |
 
-連 NVIDIA 最新的消費級旗艦卡，也只夠最小量化版的七分之一左右。CPU 混合卸載（offloading）帳面上能縮小差距——Unsloth 的 GGUF 可以拆到 VRAM 和系統 RAM——但你的 GPU 之外還需要約 200GB 系統 RAM，而且一旦多數專家層落到 CPU 記憶體，生成速度會大幅下降。一台 4× RTX 4090、256GB RAM 的工作站確實能這樣跑 2-bit 版，但光是顯示卡就要價約 **$11,020 美元（約 NT$34 萬）**（2026 年 7 月市價，每張 $2,755——數據出處見我們的[本地主機 vs 雲端 GPU 成本分析](https://glows.ai/article/local_llm_pc_vs_cloud_gpu_cost_zh_tw)）。
+連 NVIDIA 最新的消費級旗艦卡，也只夠最小量化版的七分之一左右。CPU 混合卸載（offloading）帳面上能縮小差距——Unsloth 的 GGUF 可以拆到 VRAM 和系統 RAM——但你的 GPU 之外還需要約 200GB 系統 RAM，而且一旦多數專家層落到 CPU 記憶體，生成速度會大幅下降。一台 4× RTX 4090、256GB RAM 的工作站確實能這樣跑 2-bit 版，但光是顯示卡就要價約 **$11,020 美元（約 NT$34 萬）**（2026 年 7 月市價，每張 $2,755——數據出處見我們的[本地主機 vs 雲端 GPU 成本分析](https://glows.ai/zh-TW/article/local_llm_pc_vs_cloud_gpu_cost_zh_tw)）。
 
 所以，Plan B。
 
