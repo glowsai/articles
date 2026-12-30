@@ -1,0 +1,585 @@
+---
+id: minimind_train_finetune
+title: "How to Train and Fine-Tune a Small Language Model with MiniMind (Tested on a Glows.ai RTX 4090)"
+date: "2026-12-03 17:00"
+description: "Pretrain the open-source small language model MiniMind from scratch on a Glows.ai RTX 4090, then fine-tune it with LoRA on your own Q&A data and compare the answers before and after to see what a small model can and can't learn."
+tags:
+  - Tutorial
+meta_title: 'Train and Fine-Tune MiniMind on an RTX 4090 | Glows.ai'
+meta_description: 'Learn how to pretrain the small language model MiniMind from scratch and fine-tune it with LoRA on your own Q&A data on a Glows.ai RTX 4090.'
+---
+
+This tutorial shows how to train the open-source small language model MiniMind from scratch on a single NVIDIA GeForce RTX 4090 (24GB) on [Glows.ai](https://glows.ai), then fine-tune the author's ready-made chat model with your own Q&A data and compare the answers before and after. We use the Glows.ai FAQ as the example: pretraining took 50 minutes 58 seconds, each LoRA fine-tuning run took no more than about a minute, and the fine-tuned model could answer original FAQ questions.
+
+This tutorial covers:
+
+- Creating an RTX 4090 container instance on Glows.ai
+- Downloading MiniMind and installing its packages
+- Downloading the training data (optional)
+- Pretraining MiniMind from scratch (optional)
+- Seeing how the model learns to write (optional)
+- Downloading the author's chat model
+- Preparing your own data
+- Recording the answers before fine-tuning
+- Fine-tuning with LoRA
+- Analyzing the results
+- Differences from the README
+- Releasing the instance
+
+If you only want to try fine-tuning, you can skip Parts 3, 4, and 5.
+
+Every command in this tutorial was run end to end on 2026-12-01 in the following environment:
+
+|Item|Version / Spec|
+|---|---|
+|GPU|NVIDIA GeForce RTX 4090 24GB × 1 (Container)|
+|Image|VLLM 0.26 (img-9yqo62q6): Ubuntu 24.04, CUDA 12.9, PyTorch 2.13.0|
+|Python|3.12.3|
+|MiniMind|commit 96de892|
+|transformers|4.57.6 (installed from MiniMind's `requirements.txt`)|
+|Model|minimind-3 (about 64 million parameters)|
+
+## Introduction to MiniMind
+
+[MiniMind](https://github.com/jingyaogong/minimind) is an open-source project that demonstrates how to build a language model, from a randomly initialized model that produces gibberish to one that can answer questions.
+
+- **Model size**: The main model, minimind-3, has about 64 million parameters (0.064B). According to the README, that's about 1/2700 the size of GPT-3
+- **What it covers**: Pretraining, supervised fine-tuning (SFT), LoRA, reinforcement learning, and more. The core code is written from scratch in PyTorch, so you can read it line by line
+- **Training data**: Prepared by the author and published on [Hugging Face](https://huggingface.co/datasets/jingyaogong/minimind_dataset), mostly in Simplified Chinese
+- **License**: Apache 2.0
+
+### Why an RTX 4090 and the VLLM 0.26 Image
+
+MiniMind is a compact language model. During pretraining, GPU utilization was 100% but only about 7GB of the 24GB of GPU memory was used, so a single RTX 4090 is enough. The VLLM 0.26 image already includes CUDA and PyTorch, so you only need to install MiniMind's own packages. vLLM itself isn't used this time.
+
+### A Few Terms to Know First
+
+- **Parameters**: The numbers inside the model that are adjusted during training. MiniMind has about 64 million, while a "7B" model has 7 billion. Each parameter is stored in 2 bytes
+- **Pretraining**: Having the model read large amounts of text to learn to predict what comes next. A pretrained model can continue text, but can't answer questions yet
+- **Supervised fine-tuning (SFT)**: Training on many "question → answer" examples so the model learns to answer a question instead of just continuing the text
+- **LoRA**: A fine-tuning method that leaves the original model untouched and trains only a small add-on. In this tutorial, the add-on is just 0.61% of the whole model
+- **Loss**: How wrong the model's guesses are on the training data. It should go down as training continues
+
+### Measured Times
+
+|Stage|Time on RTX 4090|
+|---|---|
+|Pretraining from scratch (1 epoch, 1,270,238 examples)|50 min 58 s|
+|LoRA fine-tuning on 67 FAQ questions|40–60 s per run|
+
+## Prerequisites
+
+- Comfortable using a terminal and connecting over SSH
+- Your own Q&A data, in the format described in Part 7
+- The RTX 4090 instance costs 0.490 Credit/h. Check the platform page for current pricing and available regions. Glows.ai bills by the second, only for the time the instance is running
+
+## Part 1: Create an Instance
+
+1. Log in to Glows.ai and click `Create New`
+2. Under `Accelerator Type`, select `GPU`, then select `NVIDIA GeForce RTX 4090` (24GB of GPU memory)
+3. On the `Official` tab of the image list, search for `VLLM` and select **VLLM 0.26** (img-9yqo62q6)
+4. Click `Complete Checkout`
+
+![](../../img/tutorials-images/26.MiniMind/01.png)
+
+Once the status changes to Running, open the instance and switch to the `Access` tab to see the SSH Command, the user (`root`), and the password.
+
+![](../../img/tutorials-images/26.MiniMind/02.png)
+
+Paste the SSH command into a terminal on your computer and enter the password to connect:
+
+```bash
+ssh -p <port> root@<host>
+```
+
+`<port>` and `<host>` are placeholders; replace them with the values shown on your instance page.
+
+Pretraining takes nearly an hour. Part 4 runs it in the background, so training continues even if SSH disconnects.
+
+## Part 2: Download MiniMind and Install Its Packages
+
+### 1. Download and Install
+
+Download the MiniMind code and install the Python packages it needs:
+
+```bash
+git clone https://github.com/jingyaogong/minimind
+cd minimind && git checkout 96de892
+pip install -r requirements.txt
+```
+
+- `git checkout 96de892` pins MiniMind to the version tested in this tutorial. Without it, the code we modify in Part 4 may no longer match after future updates
+- `pip install -r requirements.txt` installs the packages listed by the author, such as `transformers` and `datasets`. PyTorch is already in the image
+
+When installation finishes, you'll see `Successfully installed ...`, followed by a yellow `WARNING` about running pip as root. This is normal on a Container instance and can be ignored.
+
+### 2. Create a python Shortcut
+
+The README's commands use `python`, but this image only has `python3` and `python3.12`. Running `python` gives `-bash: python: command not found`:
+
+![](../../img/tutorials-images/26.MiniMind/03.png)
+
+Create a `python` shortcut that points to Python 3.12, then confirm that PyTorch can see the GPU:
+
+```bash
+ln -sf "$(command -v python3.12)" /usr/local/bin/python
+python --version
+python -c "import torch; print(torch.cuda.is_available())"
+```
+
+- The shortcut points to `python3.12` because that's the version pip just installed the packages for
+- We create a real shortcut instead of using `alias python=python3` because the background command in Part 4 (`bash -c`) can't read aliases
+
+You should see `Python 3.12.3` and `True`. `True` means PyTorch has detected the RTX 4090.
+
+![](../../img/tutorials-images/26.MiniMind/04.png)
+
+## Part 3: Download the Training Data (Optional)
+
+This data is only used for pretraining. **If you only want to fine-tune, skip Parts 3, 4, and 5 and go straight to Part 6.**
+
+The MiniMind author has published prepared training data on Hugging Face. Download the smaller (mini) pretraining set to the `dataset` folder:
+
+```bash
+hf download jingyaogong/minimind_dataset pretrain_t2t_mini.jsonl --repo-type dataset --local-dir ./dataset
+ls -lh dataset/
+```
+
+`pretrain_t2t_mini.jsonl` (1.2GB) contains 1,270,238 general Chinese and English texts for pretraining.
+
+![](../../img/tutorials-images/26.MiniMind/05.png)
+
+The screenshot also downloads `sft_t2t_mini.jsonl`, which you don't need. Downloading both files together took about 45 seconds in testing.
+
+**Note:** Most of this data is in Simplified Chinese, so a model trained only on it learns Chinese faster than English. You'll see this in Part 5.
+
+## Part 4: Pretrain MiniMind From Scratch (Optional)
+
+This step takes about 51 minutes on an RTX 4090.
+
+### 1. Keep Every Saved Version (Optional)
+
+By default, the training script saves the model every 1,000 steps and overwrites the previous version each time. To compare how the model changes during training in Part 5, we add a `--keep_history` option that keeps a separate copy of every version. Run this once in the `minimind` folder (this change was tested on commit 96de892, pinned in Part 2):
+
+```bash
+cd ~/minimind
+cat > apply_keep_history.py << 'EOF'
+# Make train_pretrain.py keep a copy of every saved version (for comparing the training process)
+p = "trainer/train_pretrain.py"
+s = open(p, encoding="utf-8").read()
+def rep(old, new):
+    global s
+    assert s.count(old) == 1, f"Target not found (or already changed): {old[:40]}"
+    s = s.replace(old, new)
+rep("        if (step % args.save_interval == 0 or step == iters) and is_main_process():",
+    "        is_extra_step = args.keep_history and epoch == 0 and step in extra_save_steps\n"
+    "        if (step % args.save_interval == 0 or step == iters or is_extra_step) and is_main_process():")
+rep("            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)",
+    "            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)\n"
+    "            if args.keep_history:\n"
+    "                history_ckp = f'{args.save_dir}/{args.save_weight}_e{epoch + 1}s{step}_{lm_config.hidden_size}{moe_suffix}.pth'\n"
+    "                torch.save({k: v.half().cpu() for k, v in state_dict.items()}, history_ckp)")
+rep("    args = parser.parse_args()",
+    "    parser.add_argument(\"--keep_history\", default=0, type=int, choices=[0, 1], help=\"Keep every saved version (0=no, 1=yes)\")\n"
+    "    parser.add_argument(\"--extra_save_steps\", type=str, default=\"50,200,500\", help=\"Extra save steps in epoch 1 (comma-separated)\")\n"
+    "    args = parser.parse_args()\n"
+    "    extra_save_steps = {int(x) for x in args.extra_save_steps.split(',') if x.strip()}")
+rep("    # ========== 7.",
+    "    if args.keep_history and not ckp_data and is_main_process():\n"
+    "        moe_suffix = '_moe' if lm_config.use_moe else ''\n"
+    "        torch.save({k: v.half().cpu() for k, v in model.state_dict().items()}, f'{args.save_dir}/{args.save_weight}_e0s0_{lm_config.hidden_size}{moe_suffix}.pth')\n"
+    "    # ========== 7.")
+open(p, "w", encoding="utf-8").write(s)
+print("Done: trainer/train_pretrain.py")
+EOF
+python apply_keep_history.py
+grep -c keep_history trainer/train_pretrain.py
+```
+
+If you see `Done: trainer/train_pretrain.py` and the number `4`, the change worked. With `--keep_history 1`, the script saves one version before training, one each at steps 50, 200, and 500, one every 1,000 steps after that, and one at the final step, for 44 files in total. Without the option, the script behaves exactly as before.
+
+### 2. Start Pretraining
+
+```bash
+cd ~/minimind/trainer
+nohup bash -c "time python -u train_pretrain.py --epochs 1 --keep_history 1" > ../pretrain.log 2>&1 &
+tail -f ../pretrain.log
+```
+
+- `nohup ... &` runs training in the background, so it continues even if SSH disconnects
+- `python -u` writes progress to the log right away; without it, the log may stay empty for a long time
+- `time` prints the total time at the end
+- `--epochs 1` reads the data only once. The default is 2 epochs, but the time in the README is for 1
+- `--keep_history 1` is the option added in the previous section. If you skipped that section, remove it and skip Part 5 as well
+- `tail -f` shows the log in real time. Press `Ctrl+C` to leave this view; training won't stop
+
+Loading the 1,270,238 examples takes only about 2 seconds, then training runs for 39,695 steps. Each log line shows the current step, `loss`, and `epoch_time`, the estimated minutes remaining.
+
+![](../../img/tutorials-images/26.MiniMind/06.png)
+
+Loss drops quickly from 7.5 over the first 1,000 steps.
+
+### 3. Check Progress
+
+You can close the terminal and do something else in the meantime. To check progress, reconnect to the instance and run:
+
+```bash
+tail -3 ~/minimind/pretrain.log
+nvidia-smi
+```
+
+`nvidia-smi` shows 100% GPU utilization but only about 7GB of the 24GB of GPU memory in use. An RTX 4090 has plenty of room for a model this small.
+
+![](../../img/tutorials-images/26.MiniMind/07.png)
+
+When training ends, the total time is printed at the end of the log. Our pretraining took **50 minutes 58 seconds**, and loss went from 7.5 to about 2.0. For comparison, the README estimates about 1.2 hours for the same data on an RTX 3090.
+
+![](../../img/tutorials-images/26.MiniMind/08.png)
+
+Because we used `--keep_history 1`, the `out` folder contains every saved version. `pretrain_768.pth` is the final version, and files like `pretrain_e1s5000_768.pth` were saved during training (epoch 1, step 5,000).
+
+![](../../img/tutorials-images/26.MiniMind/09.png)
+
+### Common Issues When Pretraining
+
+**`tail -f` shows no new output for a long time:**
+
+`-u` is missing, so the output is being buffered.
+
+**Fix:** Start training with `python -u`.
+
+**`unrecognized arguments: --keep_history`:**
+
+The change in "Keep Every Saved Version" hasn't been applied yet.
+
+**Fix:** Go back and run section 1, or remove the option.
+
+**Nothing happens after pasting a command, and the last line stays at the prompt:**
+
+The final line break wasn't copied.
+
+**Fix:** Press Enter once.
+
+**Lines keep starting with `>` and the command doesn't run:**
+
+`<< 'EOF'` is still waiting for its end marker. This often happens when you type the first line by hand and then paste the whole block.
+
+**Fix:** Press `Ctrl+C` to cancel, then paste the whole block again from the first line.
+
+## Part 5: See How the Model Learns to Write (Optional)
+
+This step needs the files kept by "Keep Every Saved Version" in Part 4. The script loads 10 of those versions and has each one continue the same sentence openings, so you can see what the model has learned at each stage. Run it in the `minimind` folder (about 1 minute):
+
+```bash
+cd ~/minimind && mkdir -p compare
+cat > ask_pretrain.py << 'EOF'
+# Show how the pretrained model learns: give every saved version the same sentence start and print how it continues.
+# Usage (run in the minimind folder): python ask_pretrain.py
+import argparse
+import torch
+from eval_llm import init_model
+from trainer.trainer_utils import setup_seed
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--versions', default='e0s0,e1s50,e1s200,e1s500,e1s1000,e1s2000,e1s5000,e1s10000,e1s20000,e1s39695', type=str)
+parser.add_argument('--prompts', default='The sky is blue because|Machine learning is|天空之所以是蓝色的，是因为', type=str)
+parser.add_argument('--max_new_tokens', default=60, type=int)
+parser.add_argument('--hidden_size', default=768, type=int)
+parser.add_argument('--num_hidden_layers', default=8, type=int)
+parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+args = parser.parse_args()
+args.load_from, args.save_dir, args.use_moe = 'model', 'out', 0
+args.lora_weight, args.lora_rank, args.inference_rope_scaling = 'None', 16, False
+
+prompts = args.prompts.split('|')
+for v in args.versions.split(','):
+    args.weight = f'pretrain_{v}'
+    model, tokenizer = init_model(args)
+    print(f"===== {args.weight} =====")
+    for p in prompts:
+        setup_seed(42)
+        inputs = tokenizer(tokenizer.bos_token + p, return_tensors="pt").to(args.device)
+        out = model.generate(inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                             max_new_tokens=args.max_new_tokens, do_sample=True, temperature=0.7, top_p=0.9,
+                             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id)
+        text = tokenizer.decode(out[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
+        print(f"{p} → {' '.join(text.split())}")
+    print()
+    del model
+EOF
+python ask_pretrain.py > compare/pretrain_progress.txt; cat compare/pretrain_progress.txt
+```
+
+The table below shows how 5 of the versions continued the text. The Chinese prompt means "The sky is blue because…":
+
+|Version|"The sky is blue because…"|「天空之所以是蓝色的，是因为…」|
+|---|---|---|
+|Before training|Gibberish in several languages, e.g. `塑料�我将 np通信以确保…`|Gibberish, e.g. `comprehen�Google控制�风险的核…`|
+|Step 50|Only punctuation and the most common Chinese characters: `，、，，。，，，的，，，和…`|Also only punctuation|
+|Step 1,000|`with the number of the value of the raling the the e. … $2 $2 ) ( 6$$ 3 \text{x )`|「他有很多高。在此，我们仍然可能很有多少？…」 (real words, but meaningless)|
+|Step 5,000|"it's not a good day. The sky is blue because it's not a good day."|「…是因为太阳光线的散射和折射的影响，是因为大气层中的热量是固体（例如水）…」 (mentions the scattering and refraction of sunlight, then claims heat in the atmosphere is a solid)|
+|Step 39,695 (final)|"it's not about the same thing. It's a beautiful blue moon, and it's a beautiful blue moon, and…"|「…是因为天空的颜色是由大气层中的气体和尘埃组成的。当太阳照射在地平线上时，太阳光线被大气层中的气」 (says the sky's color is made up of gas and dust in the atmosphere)|
+
+The table shows three things:
+
+- **The model learns in stages**: first the most common symbols, then words, then grammar, and only at the end something close to facts. By step 5,000, the Chinese answer already mentions the scattering of sunlight
+- **Chinese improves faster than English**, because most of the training data is Chinese
+- **A pretrained model only continues text, and often repeats itself** (a beautiful blue moon…). Supervised fine-tuning is the next step for teaching it to answer questions
+
+## Part 6: Download the Author's Chat Model
+
+The model we pretrained can continue text but can't hold a conversation. Teaching it to answer questions requires supervised fine-tuning (SFT), which the README estimates at about 1.1 hours on an RTX 3090 with the mini data. Instead of running it ourselves, we download the author's finished chat model as the starting point for fine-tuning:
+
+```bash
+cd ~/minimind
+hf download jingyaogong/minimind-3-pytorch full_sft_768.pth --local-dir ./out
+```
+
+The file is 138MB and downloads in about 6 seconds.
+
+![](../../img/tutorials-images/26.MiniMind/10.png)
+
+- This [PyTorch-format file](https://huggingface.co/jingyaogong/minimind-3-pytorch) is the same model as [minimind-3](https://huggingface.co/jingyaogong/minimind-3) on Hugging Face, just in a different format. The README notes that the Transformers version is usually converted from these `full_sft` weights. We use the PyTorch (`.pth`) format because MiniMind's LoRA script only reads that format
+- The author trained this model on a larger dataset, so it's a better starting point than the model we trained in Part 4
+
+**Note:** The fine-tuning that follows starts from the author's chat model, not from the model we pretrained in Part 4.
+
+## Part 7: Prepare Your Own Data
+
+Prepare your own Q&A data in the format below and save it as `lora_glows.jsonl` (you can choose another name, but change the later commands to match). This tutorial uses the Glows.ai FAQ as the example, so your training time, loss, and answers will differ from the numbers shown here.
+
+### 1. Training Data Format
+
+LoRA training data uses the same conversation format as MiniMind's supervised fine-tuning: each line is one conversation with the user's question and the assistant's answer. Here are 2 of the 67 lines in our example `lora_glows.jsonl`:
+
+```json
+{"conversations": [{"role": "user", "content": "Can Snapshots be exported?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Is there a minimum amount for online top-ups?"}, {"role": "assistant", "content": "Yes. The minimum online top-up is 10 USD, in increments of 10 USD."}]}
+```
+
+We converted **67 Q&A pairs from the public Glows.ai FAQ** into this format. We recommend leaving out content that involves service commitments or changes often, because the fine-tuned model keeps repeating what it learned.
+
+The third run in Part 9 uses another version in which every answer appears three times, each with a differently worded question, saved as `lora_glows_rephrased.jsonl` (201 lines). Prepare this file now too, so you can upload both together. Here are 3 of its lines:
+
+```json
+{"conversations": [{"role": "user", "content": "Can Snapshots be exported?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Is it possible to export a Snapshot?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Can I take my Snapshot out of Glows.ai and use it somewhere else?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+```
+
+### 2. Test Questions and the Question Script
+
+To compare versions fairly, ask the same questions every time and save the answers. Replace `test_questions.txt` with questions about your own data, including some original questions and some rephrased ones. Our 9 example questions are of three kinds:
+
+- **3 original FAQ questions**: identical to questions in the training data
+- **4 rephrased questions**: about topics in the FAQ, but worded in ways that don't appear in the training data
+- **2 questions outside the FAQ**: how much an RTX 4090 costs per hour (not in our FAQ data), and "Why is the sky blue?" (to check whether the model still remembers general knowledge)
+
+`test_questions.txt`:
+
+```text
+Can Snapshots be exported?
+Is there a minimum amount for online top-ups?
+Do I have root access?
+Can I download my snapshot to my own computer?
+What is the smallest amount I can top up?
+Can I install Docker myself on a Container machine?
+My SSH connection keeps dropping. What should I do?
+How much does an RTX 4090 cost per hour?
+Why is the sky blue?
+```
+
+`ask_faq.py` loads the model (with or without LoRA), asks each question, and prints the answer. It always picks the most likely next token, so the same model gives the same answers every time.
+
+Save the following as `ask_faq.py`:
+
+```python
+# Ask the model the same list of questions and print Q/A pairs, to compare before and after fine-tuning.
+# Usage (run in the minimind folder):
+#   Before fine-tuning: python ask_faq.py
+#   After fine-tuning:  python ask_faq.py --lora_weight lora_glows
+import argparse
+import torch
+from eval_llm import init_model
+from trainer.trainer_utils import setup_seed
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--weight', default='full_sft', type=str)
+parser.add_argument('--lora_weight', default='None', type=str)
+parser.add_argument('--questions', default='test_questions.txt', type=str)
+parser.add_argument('--max_new_tokens', default=300, type=int)
+parser.add_argument('--hidden_size', default=768, type=int)
+parser.add_argument('--num_hidden_layers', default=8, type=int)
+parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+args = parser.parse_args()
+# Other settings required by eval_llm.init_model
+args.load_from, args.save_dir, args.use_moe = 'model', 'out', 0
+args.lora_rank, args.inference_rope_scaling = 16, False
+
+model, tokenizer = init_model(args)
+questions = [q.strip() for q in open(args.questions, encoding='utf-8') if q.strip()]
+title = f"{args.weight} + {args.lora_weight}" if args.lora_weight != 'None' else args.weight
+print(f"===== Model: {title} =====\n")
+for q in questions:
+    setup_seed(42)
+    prompt = tokenizer.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer(prompt, return_tensors="pt").to(args.device)
+    out = model.generate(inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                         max_new_tokens=args.max_new_tokens, do_sample=False, repetition_penalty=1.1,
+                         pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id)
+    answer = tokenizer.decode(out[0][len(inputs["input_ids"][0]):], skip_special_tokens=True).strip()
+    print(f"Q: {q}\nA: {answer}\n")
+```
+
+### 3. Upload to the Instance
+
+On **your own computer**, send the files to the instance. Replace `<port>` and `<host>` with the values from the SSH command on the `Access` tab:
+
+```bash
+scp -P <port> lora_glows.jsonl lora_glows_rephrased.jsonl root@<host>:~/minimind/dataset/
+scp -P <port> ask_faq.py test_questions.txt root@<host>:~/minimind/
+```
+
+## Part 8: Record the Answers Before Fine-Tuning
+
+First have the author's chat model answer the test questions without any fine-tuning, as a baseline for comparison:
+
+```bash
+cd ~/minimind && mkdir -p compare
+python ask_faq.py > compare/faq_before.txt; cat compare/faq_before.txt
+```
+
+In our example, the model's English was fluent and it correctly explained "Why is the sky blue?" with Rayleigh scattering. But it knew nothing about Glows.ai and confidently made up answers:
+
+- Asked "Can Snapshots be exported?", it said yes, and described a Snapshot as a kind of fiber that makes the body vibrate
+- Asked "How much does an RTX 4090 cost per hour?", it made up a formula and arrived at $750 per hour
+
+## Part 9: Fine-Tune With LoRA
+
+We ran LoRA three times with different settings. Each run takes about a minute, so it's easy to try several and compare.
+
+### 1. First Run: Gentle Training
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows.jsonl --lora_name lora_glows --epochs 30 --batch_size 8 --max_seq_len 512
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows > compare/faq_after_v1.txt; cat compare/faq_after_v1.txt
+```
+
+- `--data_path` is the training data file, and `--lora_name` is the name the LoRA is saved under
+- `--epochs 30` reads each of the 67 examples 30 times. `--batch_size 8` gives 9 steps per epoch; the default of 32 would give only 3
+- `--max_seq_len 512` is the maximum length (in tokens) the model reads at once during training. Our longest FAQ entry is about 300 tokens, so we raised it from the default of 340 to leave some room
+- The learning rate is the default `1e-4`, which determines the size of each adjustment
+
+Training took **40 seconds**. The log shows that LoRA trained only **0.393M parameters, 0.61% of the whole model**. (The three Chinese lines are printed by MiniMind itself: total parameters 64.305 M, LoRA parameters 0.393 M, LoRA share 0.61%.) Loss went from 2.74 to about 1.7.
+
+![](../../img/tutorials-images/26.MiniMind/11.png)
+
+**Result**: The model picked up the FAQ's tone. Its answers start with "Yes." or "No." and mention the platform, the instance page, and Datadrive. But the facts are still wrong, even for questions identical to the training data. For example, it said Snapshots **can** be exported, and that the minimum top-up is "1000".
+
+### 2. Second Run: Stronger Training
+
+Raise the learning rate 10 times (`1e-3`) and increase to 50 epochs:
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows.jsonl --lora_name lora_glows_v2 --epochs 50 --batch_size 8 --max_seq_len 512 --learning_rate 1e-3
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows_v2 > compare/faq_after_v2.txt; cat compare/faq_after_v2.txt
+```
+
+Training took about **60 seconds**. Loss dropped much faster, ending at **0.012**.
+
+![](../../img/tutorials-images/26.MiniMind/12.png)
+
+With the higher learning rate, loss falls below 0.3 by epoch 11.
+
+**Result**: All 3 original questions were answered correctly, word for word as in the FAQ, for example "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment." For the RTX 4090 price, it no longer made up a number and answered "Please refer to the platform page for current pay-as-you-go prices." But most rephrased questions were still wrong, and the model could no longer answer "Why is the sky blue?", producing only an unintelligible sentence.
+
+### 3. Third Run: Stronger Training With Rephrased Questions
+
+For every answer, write 2 more differently worded questions yourself, and save them together with the originals as `lora_glows_rephrased.jsonl` (see Part 7 for the format).
+
+Keep the higher learning rate, switch the training data to `lora_glows_rephrased.jsonl`, where every answer has three differently worded questions, and use 20 epochs:
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows_rephrased.jsonl --lora_name lora_glows_v3 --epochs 20 --batch_size 8 --max_seq_len 512 --learning_rate 1e-3
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows_v3 > compare/faq_after_v3.txt; cat compare/faq_after_v3.txt
+```
+
+Training took about **59 seconds**, with loss ending between 0.02 and 0.06.
+
+![](../../img/tutorials-images/26.MiniMind/13.png)
+
+**Result**: All 3 original questions were still correct, and **2 of the 4 rephrased questions were answered correctly**. For example, asked "My SSH connection keeps dropping. What should I do?", it gave the keepalive setting from the FAQ, including the `ssh -o ServerAliveInterval=30 …` command. But when it picks the wrong FAQ entry, the answer is completely unrelated: asked "What is the smallest amount I can top up?", it listed the supported operating systems. It also answered questions outside the FAQ with some FAQ answer: asked "Why is the sky blue?", it explained how partners set prices.
+
+### 4. Comparison
+
+|Item|Before|First Run|Second Run|Third Run|
+|---|---|---|---|---|
+|Training data|–|67 examples|67 examples|201 examples (3 wordings each)|
+|Learning rate, epochs|–|1e-4, 30 epochs|1e-3, 50 epochs|1e-3, 20 epochs|
+|Training time|–|40 s|60 s|59 s|
+|Final loss|–|About 1.7|About 0.01|About 0.02–0.06|
+|Original FAQ questions (3)|0 correct|0 correct|3 correct|3 correct|
+|Rephrased questions (4)|0 correct|0 correct|1 partly correct|2 correct|
+|RTX 4090 price (not in the data)|Made up $750|Made up a price|Refers you to the platform page|Refers you to the platform page|
+|Why is the sky blue|Correct|Mostly correct, slightly garbled|Nonsense|Answers with an FAQ entry|
+
+**Note:** We wrote the 4 rephrased test questions ourselves. Their style is close to the rephrased training data, and there are only a few, so treat these numbers as a reference rather than a rigorous evaluation.
+
+### Common Issue When Fine-Tuning
+
+**Even original FAQ questions are answered incorrectly after fine-tuning:**
+
+Not enough training (learning rate too low, too few epochs).
+
+**Fix:** Try the settings from the second and third runs.
+
+## Part 10: Analyze the Results
+
+- **LoRA fine-tuning is fast and cheap.** Each run takes no more than about a minute on an RTX 4090 and trains only 0.61% of the model's parameters
+- **With these settings, the 0.064B model can adopt the FAQ's tone and reproduce the reference answers to the original training questions**, but it can't reliably answer the same question worded differently. The third run behaves much like picking the most similar FAQ entry, and it sometimes picks the wrong one
+- **The harder you train on the FAQ, the more general knowledge the model loses.** After the second and third runs, it could no longer explain why the sky is blue
+- **Two settings changed between the first and second runs** (learning rate and epochs), so we can't tell which one made the bigger difference
+
+For a support assistant that has to give correct facts, a knowledge base (retrieval) is usually a better fit: the model finds the right FAQ entry before answering, and updating an answer only means editing a document, with no retraining. Another common approach is fine-tuning a larger model, which we didn't test in this tutorial.
+
+## Part 11: Differences From the README
+
+Running the MiniMind README commands as-is on Glows.ai leads to the situations below. The commands in this tutorial already account for all of them:
+
+|README|What Happens|What This Tutorial Does|
+|---|---|---|
+|All commands use `python`|The VLLM 0.26 image only has `python3` and `python3.12`, so you get `command not found`|Create a `python` shortcut (Part 2)|
+|`train_pretrain.py` runs 2 epochs by default|The training time in the README is for 1 epoch|Add `--epochs 1` (Part 4)|
+|Saves every 1,000 steps, overwriting the previous version|You can't see how the model changes during training|Add the `--keep_history` option to keep every version (Part 4, optional)|
+|Supervised fine-tuning (SFT) follows pretraining|The README estimates about 1.1 hours on an RTX 3090|Download the author's chat model instead (Part 6)|
+|`train_lora.py` defaults to batch size 32, 10 epochs, learning rate 1e-4|With only 67 examples, that's 3 steps per epoch and the model learns almost nothing|Use batch size 8 and adjust the learning rate and epochs (Part 9)|
+
+## Part 12: Release the Instance
+
+You've now fine-tuned a language model with your own data. If you also completed Parts 4 and 5, you've trained one from scratch too, and you know what a model this small can and can't learn.
+
+Releasing the instance clears the files on its disk, so download anything you want to keep first. On **your own computer**, run:
+
+```bash
+scp -P <port> -r root@<host>:~/minimind/compare ./minimind_compare
+```
+
+- To keep model files or datasets on the platform, store them on Datadrive and mount it when you create a new instance
+- To keep the installed packages and environment, click `Take Snapshot`. Create your next instance from that Snapshot and you won't need to set everything up again
+- Click `Release` to stop billing. Glows.ai bills by the second, only for the time the instance is actually running
+
+## Contact Us
+
+If you have any questions or suggestions while using Glows.ai, feel free to contact us via email, Discord, or Line.
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

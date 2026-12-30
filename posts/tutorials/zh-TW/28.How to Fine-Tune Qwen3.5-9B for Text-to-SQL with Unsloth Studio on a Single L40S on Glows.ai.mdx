@@ -1,0 +1,564 @@
+---
+id: unsloth_studio_qwen35_text_to_sql_l40s
+title: "如何使用 Unsloth Studio 在單張 L40S 上微調 Qwen3.5-9B 做 Text-to-SQL（Glows.ai 實測）"
+date: "2026-12-30 19:00"
+description: "在 Glows.ai 的 L40S 虛擬機上，使用 Unsloth Studio 把 Qwen3.5-9B 微調成 Text-to-SQL 模型：修正資料集的欄位對應、用 LoRA 訓練、比較原始模型與微調後的模型，並匯出 LoRA adapter 與 GGUF 檔。實測 30 步訓練約 7 分鐘，GPU 記憶體用量約 24 GB。"
+tags:
+  - Tutorial
+meta_title: 'Unsloth Studio：微調 Qwen3.5-9B 做 Text-to-SQL｜Glows.ai'
+meta_description: '了解如何在 Glows.ai 的 L40S 上用 Unsloth Studio 把 Qwen3.5-9B 微調成 Text-to-SQL 模型，與原始模型比較，並匯出 LoRA adapter 與 GGUF 檔。'
+---
+
+本教程將教大家如何在 [Glows.ai](https://glows.ai) 的 L40S 虛擬機上，使用 [Unsloth Studio](https://unsloth.ai) 微調 Qwen3.5-9B，讓它把英文問題轉成 SQL。安裝好 Studio 之後，訓練、測試、匯出都在瀏覽器裡完成，不用自己寫訓練程式。
+
+實測 30 步訓練約 7 分鐘，使用約 24 GB 的 GPU 記憶體（L40S 共 48 GB）。訓練後，模型會直接回答一行 SQL，不再附上一大段說明。匯出的 GGUF 檔可以在 Studio 的 Chat 載入，每秒約生成 208 個 tokens。
+
+本教程包括以下內容：
+
+- 在 Glows.ai 建立 L40S 虛擬機
+- 透過 SSH 連線並設定連接埠轉發
+- 安裝並啟動 Unsloth Studio
+- 選擇模型、訓練方法與資料集
+- 修正資料集的欄位對應
+- 訓練並監看進度
+- 在 Chat 比較原始模型與微調後的模型
+- 將模型匯出為 LoRA adapter 與 GGUF 檔
+- 查看硬碟用量並釋放實例
+
+## Unsloth Studio 簡介
+
+Unsloth Studio 是 Unsloth 推出的網頁介面，可以用來微調、對話測試與匯出開源模型。它在你自己的機器上運行，把 Unsloth 的訓練函式庫和 llama.cpp 整合在同一個 App 裡：選好模型與資料集，就能看著 loss 下降，訓練完在對話視窗裡跟原始模型比較，最後匯出。
+
+本教程使用 [gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) 微調 [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B)。這是 Apache-2.0 授權的資料集，共有 100,000 筆訓練資料，每一筆都包含資料表結構、一個問題，以及回答這個問題的 SQL。
+
+本教程使用的環境如下：
+
+| 項目 | 版本或規格 |
+|---|---|
+| GPU | NVIDIA L40S PCIe，48 GB |
+| vCPU、記憶體、硬碟 | 12 vCPUs、80 GB、200 GB |
+| 鏡像 | Ubuntu 24.04 Docker NV580（img-5yp65oq8），已預裝 NVIDIA 580 驅動 |
+| Unsloth Studio | v0.1.934-beta（Unsloth 2026.12.8），Python 3.13 與 PyTorch 2.13.0+cu130 由 Studio 自行安裝 |
+| 模型 | unsloth/Qwen3.5-9B |
+| 資料集 | gretelai/synthetic_text_to_sql |
+
+## 前置準備
+
+- 大部分時間花在安裝 Unsloth Studio，實際長短取決於下載速度。安裝完成後，訓練、比較與匯出實測約 25 分鐘
+- L40S 虛擬機為 0.830 Credit/h
+- Hugging Face Token 非必要。實測沒有設定 Token，19 GB 的模型下載速度約 87 MB/s
+- 一台有終端機與瀏覽器的電腦，用來連線到虛擬機
+
+## 一、在 Glows.ai 建立虛擬機
+
+### 1. 建立實例
+
+點擊 `Create New` 後開始建立實例：
+
+1. GPU Model 選擇 **NVIDIA L40S PCIe**（48 GB VRAM、12 vCPUs、80 GB 記憶體、200 GB 儲存空間）
+2. 在 `Official` 分頁中，將 `Type` 設為 `Virtual Machine`，並選擇 **Ubuntu 24.04 Docker NV580** 鏡像（img-5yp65oq8）。這個鏡像已預裝 NVIDIA 580 驅動
+3. 點擊 `Complete Checkout`，費用為 0.830 Credit/h
+
+![](../../img/tutorials-images/28.Unsloth-Studio/01.png)
+
+**注意：** 本教程是在虛擬機上實測，沒有測試在容器類型的實例上安裝 Unsloth Studio。
+
+### 2. 查看連線資訊
+
+實例啟動後，到 `My Instances` 點開這台實例，在 `Access` 分頁就能看到 SSH 指令與密碼。此鏡像的登入帳號為 `glows`。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/02.png)
+
+## 二、透過 SSH 連線並設定連接埠轉發
+
+Unsloth Studio 只監聽虛擬機本機的位址（127.0.0.1），不會直接對外開放。要在瀏覽器打開它，需要用 SSH 建立一條通道，把你電腦上的連接埠轉發到虛擬機上同一個連接埠。
+
+在**你自己的電腦**上，拿 `My Instances` 裡的 SSH 指令，加上 `-L 8000:localhost:8000`（請把 `<PORT>` 與 `<HOST>` 換成你實例的值）：
+
+```bash
+ssh -L 8000:localhost:8000 -p <PORT> glows@<HOST>
+```
+
+輸入 `My Instances` 顯示的密碼。這組密碼也是這台虛擬機的 `sudo` 密碼。
+
+只要這個 SSH 連線還開著，在瀏覽器打開 `http://localhost:8000`，就會連到虛擬機上的 8000 連接埠。使用 Studio 時，請保持這個終端機視窗開啟。
+
+### 連線常見問題
+
+**在虛擬機裡執行 `ssh -L` 之後，通道沒有作用：**
+
+`-L` 必須加在「從你的電腦連到虛擬機」的那行指令上。
+
+**解決方式**：先離開虛擬機，再從你自己的電腦用上面的指令重新連線。
+
+**終端機出現 `channel 3: open failed: connect failed: Connection refused`：**
+
+瀏覽器嘗試打開 `localhost:8000` 時，虛擬機上還沒有程式在監聽 8000 連接埠。
+
+**解決方式**：啟動 Unsloth Studio（見「四、啟動 Unsloth Studio 並登入」）後重新整理瀏覽器即可。這個訊息本身沒有影響。
+
+**登入時出現 `bind [127.0.0.1]:8000: Address already in use` 與 `Could not request local forwarding`：**
+
+你電腦上的 8000 連接埠已經被別的程式占用。實測時，是一條建立了相同通道的舊 SSH 連線還開著。這時雖然還是能登入，但這條連線沒有建立通道。
+
+**解決方式**：關掉另一條連線後重新連線。想知道是誰占用了這個連接埠，可以在你自己的電腦上執行 `lsof -i :8000`（macOS 或 Linux）。也可以改轉發別的本機連接埠，例如 `ssh -L 8001:localhost:8000 -p <PORT> glows@<HOST>`，再打開 `http://localhost:8001`。
+
+## 三、安裝 Unsloth Studio
+
+### 1. 執行安裝程式
+
+在 SSH 連線中執行官方安裝指令：
+
+```bash
+curl -fsSL https://unsloth.ai/install.sh | sh
+```
+
+安裝程式會偵測 GPU 與驅動，在 `~/.unsloth/studio/unsloth_studio` 建立自己的 Python 3.13 環境，並把 PyTorch 與 Unsloth 裝在裡面，不會動到系統的 Python。實測偵測到 `NVIDIA L40S (sm_89)` 與 `580.126.09` 驅動。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/03.png)
+
+安裝過程會出現幾個黃色的警告，都不會中斷安裝：
+
+| 警告 | 代表什麼 |
+|---|---|
+| `using prebuilt llama.cpp (missing: cmake libcurl4-openssl-dev)` | Studio 改下載預先編譯好、支援 CUDA 的 llama.cpp，不自己編譯 |
+| `bubblewrap not installed` | Chat 裡的工具呼叫不會在系統沙盒中執行。本教程在「八、比較原始模型與微調後的模型」會把工具關掉 |
+| `whisper.cpp ... dictation is unavailable` | 只影響語音輸入功能 |
+
+### 2. 等待安裝完成
+
+最後一個相依套件步驟 `18/18 torchcodec` 會下載很大的 CUDA 函式庫，可能停在同一行很久。想確認它是否還在下載，可以另開一條 SSH 連線執行：
+
+```bash
+du -sh ~/.unsloth
+```
+
+只要大小持續增加，就代表還在下載。安裝完成後約占 10.5 GB。
+
+看到 `Unsloth Studio installed!` 以及 `Start Unsloth Studio now? [Y/n]` 的提問，就代表安裝完成。請輸入 `n` 後按 Enter：「四、啟動 Unsloth Studio 並登入」會改用 8000 連接埠啟動 Studio，跟 SSH 通道一致。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/04.png)
+
+安裝程式也會在 `~/.bashrc` 把 `~/.local/bin` 加進 `PATH`，之後新開的 SSH 連線都能直接使用 `unsloth` 指令。
+
+### 安裝常見問題
+
+**安裝好像卡在 `18/18 torchcodec`：**
+
+安裝程式還在下載 CUDA 函式庫，這個步驟不會顯示進度條。
+
+**解決方式**：耐心等待，並確認 `du -sh ~/.unsloth` 的大小有持續增加。
+
+**安裝完成後出現 `unsloth: command not found`：**
+
+目前的終端機是在安裝程式修改 `~/.bashrc` 之前開啟的。
+
+**解決方式**：執行 `source ~/.bashrc`，或重新用 SSH 連線。
+
+## 四、啟動 Unsloth Studio 並登入
+
+### 1. 啟動 Studio
+
+在「二、透過 SSH 連線並設定連接埠轉發」建立了通道的那個 SSH 連線中，執行：
+
+```bash
+unsloth studio -p 8000
+```
+
+`-p 8000` 必須跟 `ssh -L` 指令裡的連接埠一致。實測約 8 秒就啟動完成，並顯示 `Unsloth Studio is running` 與 `http://127.0.0.1:8000` 這個位址。
+
+第一次啟動時，log 也會顯示 `DEFAULT ADMIN ACCOUNT CREATED`，帳號名稱為 `unsloth`，初始密碼存放在 `~/.unsloth/studio/auth/.bootstrap_password`。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/05.png)
+
+**注意：** 安裝程式也提到可以用 `-H 0.0.0.0` 與 `--cloudflare` 從外部連線，這會讓 Studio 可以從虛擬機以外的地方連進來。本教程不對外開放 Studio，一律透過 SSH 通道連線。
+
+### 2. 打開 Studio 並設定密碼
+
+在你自己的電腦上，用瀏覽器打開 `http://localhost:8000`。
+
+第一次打開時，Studio 會要求你建立一組至少 8 個字元的新密碼。實測直接進入這個畫面，沒有要求輸入第 1 步的初始密碼。
+
+設定好密碼後，Studio 會顯示它偵測到的硬體。實測顯示 NVIDIA L40S、44 GB VRAM 與 79 GB 系統記憶體。接著進入 Chat 頁面。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/06.png)
+
+### 3. 讓 Studio 在斷線後繼續運行
+
+第 1 步啟動的 Studio 是在 SSH 連線的前景執行，連線一斷就可能跟著停止，例如訓練到一半電腦進入睡眠。建議改成在背景執行：
+
+1. 在正在執行 Studio 的連線中，按 `Ctrl + C` 停止它
+2. 改用背景方式重新啟動，並把 log 寫進 `~/studio.log`：
+
+```bash
+nohup unsloth studio -p 8000 > ~/studio.log 2>&1 &
+```
+
+終端機會顯示工作編號與程序編號，例如 `[1] 54152`。
+
+3. 等約 15 秒，確認已經啟動：
+
+```bash
+tail -n 5 ~/studio.log
+```
+
+log 最後出現 `To stop Unsloth Studio: press Ctrl+C`，就代表 Studio 已經在運行。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/07.png)
+
+實測時，我們接著關掉所有 SSH 連線，再用「二、透過 SSH 連線並設定連接埠轉發」的 `ssh -L` 指令重新連線，Studio 仍在運行：
+
+```bash
+pgrep -af unsloth
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/08.png)
+
+重新打開瀏覽器後，不需要再次登入，先前的訓練紀錄也都還在 `History` 裡。
+
+之後要停止 Studio，先用 `pgrep -af unsloth` 查出程序編號，再執行 `kill <PID>`。
+
+### 登入常見問題
+
+**Studio 顯示成其他語言：**
+
+Studio 會跟隨瀏覽器的語言設定。
+
+**解決方式**：點左下角的設定圖示，打開 `General`，修改 `Display language`。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/09.png)
+
+## 五、選擇模型、訓練方法與資料集
+
+點左側選單的 `Train`。`Configure` 分頁分成三個區塊，右側的 `Run preview` 會彙整你目前的選擇。
+
+### 1. 模型與訓練方法
+
+1. 在 `Model` 搜尋 `Qwen3.5-9B`，選擇 `unsloth/Qwen3.5-9B`
+2. 在 `Method` 選擇 `LoRA`，`Run preview` 應該會顯示 `LoRA · 16-bit`
+3. `HF token` 維持 `Not set`，`Train as` 維持 `Language model`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/10.png)
+
+Studio 提供四種訓練方法：
+
+| 方法 | 訓練的內容 | Unsloth 列出的 9B 模型最低 VRAM |
+|---|---|---|
+| QLoRA（預設） | 在 4-bit 版本的模型上訓練一個小型 adapter | 6.5 GB |
+| LoRA | 在完整 16-bit 模型上訓練一個小型 adapter | 24 GB |
+| Full fine-tune | 模型的全部權重 | 未列出 |
+| Continued pretraining | 用純文字繼續預訓練，不使用對話格式 | 未列出 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/11.png)
+
+L40S 的記憶體足夠使用 LoRA，模型可以維持 16-bit，不必壓縮成 4-bit。實測 LoRA 訓練約使用 22～24 GiB。
+
+### 2. 資料集
+
+1. 在 `Dataset` 搜尋 Hugging Face 上的 `gretelai/synthetic_text_to_sql` 並選擇它
+2. `Subset` 維持 `default`，`Train Split` 維持 `train`，`Evaluation Split` 維持 `None`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/12.png)
+
+### 3. 訓練參數
+
+在 `Parameters` 維持 `Simple` 模式，把 `Project Name` 設為 `text-to-sql-lora`，其他保留 Studio 針對 Qwen3.5-9B 自動填入的預設值：
+
+| 參數 | 數值 |
+|---|---|
+| Max Steps | 30 |
+| Batch | 2 × 4 = 每步 8 筆 |
+| Context | 2048 tokens |
+| Learning Rate | 0.001 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/13.png)
+
+30 步 × 8 筆，只會用到 100,000 筆中的 240 筆。這已經足以看到模型的回答格式改變，也就是本教程的目標。Studio 也提示，完整跑過一次資料集需要 12,500 步。
+
+### 設定常見問題
+
+**Method 變回 QLoRA：**
+
+實測在一次訓練結束後，Train 頁面把 `Method` 重設回預設的 QLoRA，但資料集的設定有保留。
+
+**解決方式**：點擊 `Start Training` 之前，先確認 `Run preview` 顯示的是 `LoRA · 16-bit`。
+
+## 六、修正欄位對應
+
+Studio 會自動猜測資料集裡哪個欄位是問題、哪個欄位是答案。這個資料集它猜錯了：照它的猜測訓練，模型學會的是解釋 SQL，而不是寫 SQL。開始訓練前，請先檢查並修正欄位對應。
+
+### 1. 檢查 Studio 的猜測
+
+在 Dataset 區塊點擊 `View dataset`。`Dataset Preview` 會在每個欄位上方顯示一個角色下拉選單，並在上方的方框顯示 Studio 的猜測：
+
+| 欄位 | 內容 | Studio 的猜測 |
+|---|---|---|
+| `domain_description` | 一句描述業務領域的說明 | System |
+| `sql_prompt` | 英文問題 | User |
+| `sql_explanation` | 對 SQL 的解釋 | Assistant |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/14.png)
+
+Assistant 角色就是模型要學著寫出來的內容。照這個猜測，模型會學到解釋 SQL，而不是寫 SQL。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/15.png)
+
+### 2. 重新設定角色
+
+修改下拉選單，讓模型看到資料表結構與問題，並學著用 SQL 回答：
+
+| 欄位 | 角色 |
+|---|---|
+| `sql_context`（`CREATE TABLE` 與 `INSERT` 語句） | System |
+| `sql_prompt` | User |
+| `sql` | Assistant |
+| `domain_description` | None |
+| `sql_explanation` | None |
+
+其他欄位都維持 `None`。上方的方框會更新為 `sql_prompt → User`、`sql_context → System` 與 `sql → Assistant`。Studio 會自動儲存欄位對應，直接關閉預覽即可。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/16.png)
+
+### 3. 檢查 tokens
+
+點擊 `Preview tokens`，就能看到前幾筆資料實際送進 Qwen3.5-9B 的樣子，被訓練的 tokens 會以顏色標示：
+
+- system 段落是 `CREATE TABLE` 語句，user 段落是問題
+- assistant 段落只有 SQL。實測第一筆資料的 193 個 tokens 中，有 46 個（24%）會被訓練
+- assistant 段落開頭有一個空的 `<think></think>`。這是 Qwen3.5 在關閉思考模式時的對話模板，屬於正常現象
+
+![](../../img/tutorials-images/28.Unsloth-Studio/17.png)
+
+如果標示顏色的部分是一段英文說明而不是 SQL，就代表欄位對應還沒改對。
+
+## 七、訓練並監看進度
+
+### 1. 開始訓練
+
+點擊 `Start Training`。Studio 會切換到 `Current Run` 分頁，並跳出啟動視窗，顯示兩項下載：
+
+- `Dataset`：34 MB，幾秒內完成
+- `Model weights`：約 19 GB。實測下載速度約 87 MB/s，約 4 分鐘
+
+下載完成後，Studio 會載入模型、加上 LoRA adapter，並在第一步之前處理完資料集的全部 100,000 筆資料。上方的狀態列會顯示目前階段，例如 `Map 21% (21,000/100,000)`。實測從點擊 Start Training 到訓練結束約 15 分鐘。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/18.png)
+
+可以用啟動視窗的縮小（–）按鈕把它收起來，看後面的訓練畫面。
+
+### 2. 監看訓練
+
+`Current Run` 分頁會顯示目前步數、loss 與 learning rate、`GPU Monitor`，以及 training loss、gradient norm 與 learning rate 的圖表。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/19.png)
+
+這次訓練 Studio 顯示的數據：
+
+| 項目 | 數值 |
+|---|---|
+| 訓練時間 | 30 步共 6 分 49 秒 |
+| Loss | 從第 1 步的 0.87 降到第 30 步的 0.20 |
+| GPU 記憶體 | 載入模型後 18.5 GiB，訓練中 21～24 GiB |
+| 設定面板顯示的參數 | LoRA rank 16、alpha 16、dropout 0、AdamW 8-bit 優化器、5 步 warmup |
+
+loss 在前 5 步快速下降，之後穩定在 0.2～0.3 左右。learning rate 在 5 步 warmup 期間上升，之後逐步降到接近 0。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/20.png)
+
+訓練結束後，狀態列會顯示 `Training completed!`，以及模型儲存的資料夾（位於 `~/.unsloth/studio/outputs/`）。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/21.png)
+
+### 訓練常見問題
+
+**要等好幾分鐘才開始第 1 步：**
+
+第一次訓練時，Studio 要先下載模型，而且就算只跑幾步，也會先處理完整個資料集。
+
+**解決方式**：等狀態列出現 `Training in progress`。模型只需要下載一次。
+
+**GPU Monitor 顯示 0% 使用率：**
+
+監控顯示的是即時取樣。實測訓練期間會在 0% 到 47% 之間跳動，同時 GPU 記憶體維持在 21 GiB 以上，功耗升到約 120 W。
+
+**解決方式**：確認步數有在增加即可。想直接查看 GPU 狀態，可以另開一條 SSH 連線執行 `nvidia-smi`。
+
+## 八、比較原始模型與微調後的模型
+
+Studio 的 Compare 模式會把同一則訊息同時送給原始模型與微調後的模型，左右並排顯示。
+
+### 1. 開啟 Compare 模式
+
+在訓練完成的畫面點擊 `Compare in Chat`。Chat 會在左邊顯示 `BASE MODEL`、右邊顯示 `FINE-TUNED`，兩邊預設都關閉思考模式。實測載入兩個模型約需 1 分鐘。
+
+### 2. 加入資料表結構並關閉工具
+
+模型訓練時，資料表結構放在 system 段落，所以測試時也用同樣的方式提供：
+
+1. 點右上角的面板圖示，打開 `Run settings`
+2. 在 `System Prompt` 貼上資料表結構。我們用了兩個不在資料集裡、自己編的資料表：
+
+```sql
+CREATE TABLE customers (customer_id INT, name VARCHAR(50), country VARCHAR(30)); CREATE TABLE orders (order_id INT, customer_id INT, order_date DATE, total DECIMAL(10,2));
+```
+
+3. 在訊息輸入列關閉 `Search` 與 `Tools`，讓兩個模型只靠自己回答
+
+### 3. 發送問題
+
+把這則訊息同時送給兩個模型：
+
+```text
+What is the total order amount for each country in 2024, sorted from highest to lowest?
+```
+
+微調後的模型只回答了一行 SQL：
+
+```sql
+SELECT c.country, SUM(o.total) as total_amount FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE YEAR(o.order_date) = 2024 GROUP BY c.country ORDER BY total_amount DESC;
+```
+
+| | 原始模型 | 微調後的模型 |
+|---|---|---|
+| 回答內容 | 一句開場白、放在程式碼區塊裡的 SQL，再加上條列說明 | 只有 SQL |
+| SQL 是否正確 | 正確 | 正確 |
+| Compare 模式下的速度 | 16.5 tokens/s | 6.3 tokens/s |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/22.png)
+
+兩邊的 SQL 都正確。訓練 30 步之後，改變的是回答的格式：微調後的模型只回傳 SQL，比較方便直接交給資料庫或其他程式使用。這裡只問了一題，屬於抽查，不是準確度測試。如果要評估準確度，需要訓練更多步並設定 `Evaluation Split`，本教程沒有測試。
+
+微調後的模型在 Compare 模式下比較慢。這時 Studio 是以「原始模型 + 未合併的 LoRA adapter」的方式執行，而且兩個模型同時載入。「九、匯出模型」中匯出的 GGUF 檔，速度快很多。
+
+### 比較常見問題
+
+**原始模型沒有直接回答，而是去搜尋網路：**
+
+實測時 `Search` 與 `Tools` 是開著的。原始模型去搜尋了 SQL 教學，還要求打開一個網頁。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/23.png)
+
+**解決方式**：點擊 `Deny`，在訊息輸入列關閉 `Search` 與 `Tools`，再點回答下方的重新生成圖示。
+
+## 九、匯出模型
+
+在訓練完成的畫面點擊 `Export Model`。Export 頁面已經選好這次的訓練與 checkpoint，並提供三種匯出方式：
+
+| 方式 | 會得到什麼 | 適合的情況 |
+|---|---|---|
+| Merged Model | 合併了 adapter 的完整 16-bit 模型 | 用支援 Hugging Face 模型的工具提供服務 |
+| LoRA Only | 只有 adapter 檔案 | 保留原始模型，再把 adapter 疊上去使用 |
+| GGUF / Llama.cpp | 量化後的單一模型檔 | 用 llama.cpp 或其他本機推論工具執行 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/24.png)
+
+本章會匯出 LoRA adapter 與 GGUF 檔，再到 Chat 測試 GGUF 檔。
+
+### 1. 匯出 LoRA adapter
+
+1. 選擇 `LoRA Only`，維持 `Adapter (safetensors)`。Studio 估計約 204 MB
+2. 點擊 `Export Model`，選擇 `Save Locally`，資料夾維持預設
+3. 點擊 `Start Export`
+
+實測匯出約 35 秒。adapter 會存在 `~/.unsloth/studio/exports/` 底下、名稱以 `-adapter` 結尾的資料夾，占用 214 MB。使用時，需要搭配 `unsloth/Qwen3.5-9B` 原始模型載入。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/25.png)
+
+### 2. 匯出 GGUF 檔
+
+1. 選擇 `GGUF / Llama.cpp`，`Export target` 維持 `Full model`。Studio 會先把 adapter 合併進模型，再進行量化
+2. 在 `Quantization Levels` 選擇 `Q4_K_M`（約 5.8 GB），這是 Studio 標示的推薦選項。可選範圍從 IQ2_XXS（約 2.5 GB）到 F16（約 19 GB）
+3. `Importance matrix (imatrix)` 維持關閉
+4. 點擊 `Export Model`，選擇 `Save Locally`，再點擊 `Start Export`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/26.png)
+
+匯出 log 會顯示三個階段：把 adapter 合併成 16-bit 模型、轉成 bf16 的 GGUF 檔、再量化成 Q4_K_M。log 預估至少需要 16 分鐘，實測整個匯出只花了 5 分 21 秒，其中合併約 1 分 24 秒。
+
+完成後，`~/.unsloth/studio/exports/` 底下會多一個以 `-GGUF` 結尾的資料夾，共 6.3 GB，裡面有兩個檔案：
+
+- `Qwen3.5-9B.Q4_K_M.gguf`：模型本體
+- `Qwen3.5-9B.BF16-mmproj.gguf`：llama.cpp 處理圖片輸入時使用的 projector 檔。只處理文字時不需要
+
+![](../../img/tutorials-images/28.Unsloth-Studio/27.png)
+
+log 也顯示 Studio 在同一個資料夾放了 Ollama 用的 `Modelfile`。我們沒有用 Ollama 測試。
+
+### 3. 在 Chat 測試 GGUF 檔
+
+1. 點擊 `New chat`，再點訊息輸入列上的模型名稱
+2. 在 `Exported` 底下選擇標示 `Q4_K_M` 的那一項。載入完成後，訊息輸入列會顯示 `GGUF · Q4_K_M`
+3. `System Prompt` 保留資料表結構，`Search` 與 `Tools` 維持關閉
+
+![](../../img/tutorials-images/28.Unsloth-Studio/28.png)
+
+我們換了一個新問題：
+
+```text
+Which customers placed more than 3 orders in 2024? Show their names and order counts.
+```
+
+GGUF 模型一樣只回答 SQL，速度為每秒 207.8 個 tokens：
+
+```sql
+SELECT c.name, COUNT(o.order_id) AS order_count FROM customers c INNER JOIN orders o ON c.customer_id = o.customer_id AND YEAR(o.order_date) = 2024 GROUP BY c.name HAVING order_count > 3;
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/29.png)
+
+這個查詢可以運作，但有一個小問題：它用 `name` 分組，如果有兩位客戶同名，會被算成同一個人。改用 `customer_id` 與 `name` 一起分組就能避免。
+
+### 匯出常見問題
+
+**GGUF 的 log 出現 `Cache check failed: tokenizer.model not found in local cache`：**
+
+匯出時會先在快取裡找 tokenizer 檔案，這則訊息代表沒找到。實測出現這則訊息後，匯出仍正常繼續並完成。
+
+**解決方式**：不需要處理，等到出現 `Export finished successfully` 即可。
+
+**GGUF 匯出好像卡在 15%：**
+
+合併與轉檔的階段進行時，進度條會一直停在 15%。
+
+**解決方式**：往下捲到 `Export output`，看 log 確認進度。
+
+## 十、查看硬碟用量並釋放實例
+
+### 1. 查看硬碟用量
+
+想知道 Studio、模型與匯出檔各占多少空間，可以執行：
+
+```bash
+df -h ~
+du -sh ~/.unsloth ~/.cache/huggingface
+du -sh ~/.unsloth/studio/exports/*
+```
+
+完成本教程所有步驟後，虛擬機的 197 GB 硬碟共使用了 44 GB：
+
+| 資料夾 | 大小 | 內容 |
+|---|---|---|
+| `~/.cache/huggingface` | 19 GB | Qwen3.5-9B 模型與資料集 |
+| `~/.unsloth` | 17 GB | Studio 本身（約 10.5 GB）、訓練結果與匯出檔 |
+| GGUF 匯出資料夾 | 6.3 GB | 包含在 `~/.unsloth` 裡 |
+| LoRA 匯出資料夾 | 214 MB | 包含在 `~/.unsloth` 裡 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/30.png)
+
+以上是匯出完成後量到的數字。GGUF 匯出進行中，還會暫時寫入合併後的 16-bit 模型與 bf16 的 GGUF 檔，完成後 Studio 會刪掉它們，所以請預留額外的空間。L40S 虛擬機的 200 GB 硬碟綽綽有餘。
+
+### 2. 釋放實例
+
+使用完畢後，到 `My Instances` 釋放實例。實例在運行期間會持續計費。
+
+**注意：** 釋放後，Studio、下載的模型、訓練紀錄與匯出檔都會一併刪除。需要保留的檔案，請先複製到你自己的電腦，例如使用 `scp`。
+
+## 聯絡我們
+
+使用 Glows.ai 時若有問題或建議，可透過 email、Discord 或 Line 聯絡我們。
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

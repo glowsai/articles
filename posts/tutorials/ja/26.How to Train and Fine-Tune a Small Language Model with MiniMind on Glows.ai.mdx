@@ -1,0 +1,585 @@
+---
+id: minimind_train_finetune
+title: "MiniMind で小型言語モデルをゼロから学習・ファインチューニングする方法（Glows.ai RTX 4090 で実測）"
+date: "2026-12-03 17:00"
+description: "Glows.ai の RTX 4090 でオープンソースの小型言語モデル MiniMind をゼロから事前学習し、自分の Q&A データで LoRA ファインチューニングを行います。前後の回答を比較し、小さなモデルに何が学べて何が学べないのかを確認します。"
+tags:
+  - Tutorial
+meta_title: 'RTX 4090 で MiniMind を学習・ファインチューニング｜Glows.ai'
+meta_description: 'Glows.ai の RTX 4090 で小型言語モデル MiniMind をゼロから事前学習し、自分の Q&A データで LoRA ファインチューニングする方法を解説します。'
+---
+
+このチュートリアルでは、[Glows.ai](https://glows.ai) の NVIDIA GeForce RTX 4090（24GB）1 枚で、オープンソースの小型言語モデル MiniMind をゼロから学習し、さらに作者が学習済みの対話モデルを自分の Q&A データでファインチューニングして、前後の回答を比較する方法を解説します。例として Glows.ai の FAQ を使います。事前学習は実測 50 分 58 秒、LoRA ファインチューニングは 1 回あたり約 1 分以内で、学習後は FAQ の原題に正しく答えられるようになりました。
+
+このチュートリアルの内容は以下のとおりです。
+
+- Glows.ai で RTX 4090 コンテナインスタンスを作成する
+- MiniMind をダウンロードしてパッケージをインストールする
+- 学習データをダウンロードする（省略可）
+- MiniMind をゼロから事前学習する（省略可）
+- モデルが文章を書けるようになる過程を見る（省略可）
+- 作者の学習済み対話モデルをダウンロードする
+- 自分のデータを準備する
+- ファインチューニング前の回答を記録する
+- LoRA でファインチューニングする
+- 結果を分析する
+- README との違い
+- インスタンスを解放する
+
+ファインチューニングだけを試したい場合は、パート 3、4、5 を省略できます。
+
+このチュートリアルのコマンドは、2026-12-01 に以下の環境で一連の手順を実際に通して実行しています。
+
+|項目|バージョン / スペック|
+|---|---|
+|GPU|NVIDIA GeForce RTX 4090 24GB × 1（Container）|
+|イメージ|VLLM 0.26（img-9yqo62q6）：Ubuntu 24.04、CUDA 12.9、PyTorch 2.13.0|
+|Python|3.12.3|
+|MiniMind|commit 96de892|
+|transformers|4.57.6（MiniMind の `requirements.txt` に沿ってインストール）|
+|モデル|minimind-3（約 6400 万パラメータ）|
+
+## MiniMind の紹介
+
+[MiniMind](https://github.com/jingyaogong/minimind) は、言語モデルの作り方を最初から最後まで示すオープンソースプロジェクトです。意味のない文字列しか出力できない空のモデルから、質問に答えられるモデルになるまでを体験できます。
+
+- **モデルサイズ**：主力モデルの minimind-3 は約 6400 万パラメータ（0.064B）。README によると、GPT-3 の約 1/2700 です
+- **対象範囲**：事前学習、指示チューニング（SFT）、LoRA、強化学習など。コアのコードは PyTorch でゼロから書かれており、1 行ずつ読んで理解できます
+- **学習データ**：作者が整理して [Hugging Face](https://huggingface.co/datasets/jingyaogong/minimind_dataset) で公開しており、大半は簡体字中国語です
+- **ライセンス**：Apache 2.0
+
+### RTX 4090 と VLLM 0.26 イメージを使う理由
+
+MiniMind は小さなモデルです。実測では、事前学習中の GPU 使用率は 100%、GPU メモリは 24GB のうち約 7GB しか使わず、RTX 4090 1 枚で十分でした。VLLM 0.26 イメージには CUDA と PyTorch が入っているため、MiniMind に必要なパッケージを追加するだけで済みます。vLLM 自体は今回使いません。
+
+### 先に知っておきたい用語
+
+- **パラメータ**：学習中に調整される、モデル内部の数値です。MiniMind は約 6400 万個、よく聞く「7B」モデルは 70 億個です。1 パラメータは 2 bytes で保存されます
+- **事前学習（Pretraining）**：大量の文章を読ませ、次に続く文字を予測できるようにします。事前学習だけのモデルは文章の続きを書けますが、質問にはまだ答えられません
+- **指示チューニング（SFT）**：大量の「質問→回答」の例で学習し、単に続きを書くのではなく、質問に答えられるようにします
+- **LoRA**：元のモデルには手を加えず、横に追加した小さな部分だけを学習するファインチューニング手法です。このチュートリアルでは、その部分はモデル全体の 0.61% だけです
+- **Loss**：学習データに対して、モデルの予測がどれだけ外れているかを表します。学習が進むほど下がるはずです
+
+### 実測時間
+
+|段階|RTX 4090 での所要時間|
+|---|---|
+|ゼロからの事前学習（1 エポック、1,270,238 件）|50 分 58 秒|
+|FAQ 67 問での LoRA ファインチューニング|1 回 40〜60 秒|
+
+## 事前準備
+
+- ターミナルの操作と SSH 接続ができること
+- 自分の Q&A データ（形式はパート 7 を参照）
+- RTX 4090 インスタンスは 0.490 Credit/h です。実際の料金と利用可能なリージョンはプラットフォームのページで確認してください。Glows.ai は秒単位の課金で、インスタンスが稼働している時間だけ課金されます
+
+## パート 1：インスタンスを作成する
+
+1. Glows.ai にログインし、`Create New` をクリック
+2. `Accelerator Type` で `GPU` を選び、`NVIDIA GeForce RTX 4090`（GPU メモリ 24GB）を選択
+3. イメージ一覧の `Official` タブで `VLLM` を検索し、**VLLM 0.26**（img-9yqo62q6）を選択
+4. `Complete Checkout` をクリック
+
+![](../../img/tutorials-images/26.MiniMind/01.png)
+
+ステータスが Running になったら、インスタンスを開いて `Access` タブに切り替えると、SSH Command、ユーザー（`root`）、パスワードを確認できます。
+
+![](../../img/tutorials-images/26.MiniMind/02.png)
+
+SSH コマンドを自分のパソコンのターミナルに貼り付け、パスワードを入力して接続します。
+
+```bash
+ssh -p <port> root@<host>
+```
+
+`<port>` と `<host>` はプレースホルダーです。インスタンスページに表示されている値に置き換えてください。
+
+事前学習には 1 時間近くかかります。パート 4 ではバックグラウンドで実行するため、SSH が切断されても学習は止まりません。
+
+## パート 2：MiniMind をダウンロードしてパッケージをインストールする
+
+### 1. ダウンロードとインストール
+
+MiniMind のコードをダウンロードし、必要な Python パッケージをインストールします。
+
+```bash
+git clone https://github.com/jingyaogong/minimind
+cd minimind && git checkout 96de892
+pip install -r requirements.txt
+```
+
+- `git checkout 96de892` で、MiniMind をこのチュートリアルで検証したバージョンに固定します。固定しないと、今後の更新でパート 4 の変更箇所が合わなくなる可能性があります
+- `pip install -r requirements.txt` で、`transformers` や `datasets` など作者が指定したパッケージをインストールします。PyTorch はイメージに含まれています
+
+完了すると `Successfully installed ...` と表示され、続いて root で pip を実行しているという黄色の `WARNING` が出ます。Container インスタンスでは正常な表示なので、無視してかまいません。
+
+### 2. python のショートカットを作成する
+
+README のコマンドは `python` を使いますが、このイメージには `python3` と `python3.12` しかありません。`python` を実行すると `-bash: python: command not found` と表示されます。
+
+![](../../img/tutorials-images/26.MiniMind/03.png)
+
+Python 3.12 を指す `python` のショートカットを作成し、PyTorch が GPU を認識しているか確認します。
+
+```bash
+ln -sf "$(command -v python3.12)" /usr/local/bin/python
+python --version
+python -c "import torch; print(torch.cuda.is_available())"
+```
+
+- `python3.12` を指すのは、先ほど pip がこのバージョンにパッケージをインストールしたためです
+- `alias python=python3` ではなく実際のショートカットを作るのは、パート 4 でバックグラウンド実行するコマンド（`bash -c`）が alias を読み込めないためです
+
+`Python 3.12.3` と `True` が表示されるはずです。`True` は PyTorch が RTX 4090 を認識していることを示します。
+
+![](../../img/tutorials-images/26.MiniMind/04.png)
+
+## パート 3：学習データをダウンロードする（省略可）
+
+このデータは事前学習でのみ使います。**ファインチューニングだけを行う場合は、パート 3、4、5 を省略してパート 6 に進んでください。**
+
+MiniMind の作者は、整理済みの学習データを Hugging Face で公開しています。そのうち小さい方（mini）の事前学習データを `dataset` フォルダにダウンロードします。
+
+```bash
+hf download jingyaogong/minimind_dataset pretrain_t2t_mini.jsonl --repo-type dataset --local-dir ./dataset
+ls -lh dataset/
+```
+
+`pretrain_t2t_mini.jsonl`（1.2GB）は、事前学習用の一般的な中国語・英語の文章 1,270,238 件です。
+
+![](../../img/tutorials-images/26.MiniMind/05.png)
+
+スクリーンショットでは `sft_t2t_mini.jsonl` もダウンロードしていますが、不要です。実測では 2 つのファイルを同時にダウンロードして約 45 秒でした。
+
+**注意：** データの大半は簡体字中国語のため、このデータだけで学習したモデルは英語より中国語を早く習得します。パート 5 で確認できます。
+
+## パート 4：MiniMind をゼロから事前学習する（省略可）
+
+このステップは RTX 4090 で約 51 分かかります。
+
+### 1. すべての保存バージョンを残す（省略可）
+
+学習スクリプトは、デフォルトで 1,000 ステップごとにモデルを保存し、毎回前のバージョンを上書きします。パート 5 で学習中の変化を比較できるよう、各バージョンを別に残す `--keep_history` オプションを追加します。`minimind` フォルダで 1 回実行してください（この変更は、パート 2 で固定した commit 96de892 で検証しています）。
+
+```bash
+cd ~/minimind
+cat > apply_keep_history.py << 'EOF'
+# Make train_pretrain.py keep a copy of every saved version (for comparing the training process)
+p = "trainer/train_pretrain.py"
+s = open(p, encoding="utf-8").read()
+def rep(old, new):
+    global s
+    assert s.count(old) == 1, f"Target not found (or already changed): {old[:40]}"
+    s = s.replace(old, new)
+rep("        if (step % args.save_interval == 0 or step == iters) and is_main_process():",
+    "        is_extra_step = args.keep_history and epoch == 0 and step in extra_save_steps\n"
+    "        if (step % args.save_interval == 0 or step == iters or is_extra_step) and is_main_process():")
+rep("            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)",
+    "            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)\n"
+    "            if args.keep_history:\n"
+    "                history_ckp = f'{args.save_dir}/{args.save_weight}_e{epoch + 1}s{step}_{lm_config.hidden_size}{moe_suffix}.pth'\n"
+    "                torch.save({k: v.half().cpu() for k, v in state_dict.items()}, history_ckp)")
+rep("    args = parser.parse_args()",
+    "    parser.add_argument(\"--keep_history\", default=0, type=int, choices=[0, 1], help=\"Keep every saved version (0=no, 1=yes)\")\n"
+    "    parser.add_argument(\"--extra_save_steps\", type=str, default=\"50,200,500\", help=\"Extra save steps in epoch 1 (comma-separated)\")\n"
+    "    args = parser.parse_args()\n"
+    "    extra_save_steps = {int(x) for x in args.extra_save_steps.split(',') if x.strip()}")
+rep("    # ========== 7.",
+    "    if args.keep_history and not ckp_data and is_main_process():\n"
+    "        moe_suffix = '_moe' if lm_config.use_moe else ''\n"
+    "        torch.save({k: v.half().cpu() for k, v in model.state_dict().items()}, f'{args.save_dir}/{args.save_weight}_e0s0_{lm_config.hidden_size}{moe_suffix}.pth')\n"
+    "    # ========== 7.")
+open(p, "w", encoding="utf-8").write(s)
+print("Done: trainer/train_pretrain.py")
+EOF
+python apply_keep_history.py
+grep -c keep_history trainer/train_pretrain.py
+```
+
+`Done: trainer/train_pretrain.py` と数字の `4` が表示されれば成功です。`--keep_history 1` を付けると、学習開始前に 1 つ、50、200、500 ステップで 1 つずつ、以降は 1,000 ステップごと、さらに最終ステップで保存され、合計 44 ファイルになります。このオプションを付けなければ、動作は元のままです。
+
+### 2. 事前学習を開始する
+
+```bash
+cd ~/minimind/trainer
+nohup bash -c "time python -u train_pretrain.py --epochs 1 --keep_history 1" > ../pretrain.log 2>&1 &
+tail -f ../pretrain.log
+```
+
+- `nohup ... &` でバックグラウンド実行するため、SSH が切断されても学習は続きます
+- `python -u` で進捗がすぐログに書き込まれます。付けないと、ログが長い間空のままになることがあります
+- `time` は終了時に合計時間を表示します
+- `--epochs 1` でデータを 1 回だけ読みます。デフォルトは 2 エポックですが、README に書かれた時間は 1 エポックのものです
+- `--keep_history 1` は前の節で追加したオプションです。前の節を省略した場合はこれを外し、パート 5 も省略してください
+- `tail -f` はログをリアルタイムで表示します。`Ctrl+C` で表示を終了しても、学習は止まりません
+
+1,270,238 件のデータの読み込みは約 2 秒で終わり、続いて 39,695 ステップの学習が始まります。ログの各行には、現在のステップ、`loss`、残り時間の目安（分）を示す `epoch_time` が表示されます。
+
+![](../../img/tutorials-images/26.MiniMind/06.png)
+
+最初の 1,000 ステップで、loss は 7.5 から急速に下がります。
+
+### 3. 進捗を確認する
+
+この間はターミナルを閉じて別の作業をしてもかまいません。進捗を見るには、インスタンスに再接続して実行します。
+
+```bash
+tail -3 ~/minimind/pretrain.log
+nvidia-smi
+```
+
+`nvidia-smi` では GPU 使用率が 100%、GPU メモリは 24GB のうち約 7GB だけ使われていることがわかります。これほど小さなモデルなら、RTX 4090 には十分な余裕があります。
+
+![](../../img/tutorials-images/26.MiniMind/07.png)
+
+学習が終わると、ログの最後に合計時間が表示されます。今回の事前学習は **50 分 58 秒**で、loss は 7.5 から約 2.0 まで下がりました。README の見積もりでは、同じデータで RTX 3090 なら約 1.2 時間です。
+
+![](../../img/tutorials-images/26.MiniMind/08.png)
+
+`--keep_history 1` を付けたため、`out` フォルダには各バージョンが保存されています。`pretrain_768.pth` が最終版で、`pretrain_e1s5000_768.pth` のようなファイルは学習途中のバージョン（1 エポック目、5,000 ステップ）です。
+
+![](../../img/tutorials-images/26.MiniMind/09.png)
+
+### 事前学習でよくある問題
+
+**`tail -f` に長い間新しい出力が表示されない：**
+
+`-u` を付けていないため、出力がバッファに溜まっています。
+
+**解決方法：** `python -u` で学習を開始してください。
+
+**`unrecognized arguments: --keep_history` と表示される：**
+
+「すべての保存バージョンを残す」の変更をまだ実行していません。
+
+**解決方法：** 第 1 節に戻って実行するか、このオプションを外してください。
+
+**コマンドを貼り付けても反応がなく、最後の行が入力行に残っている：**
+
+コピー時に最後の改行が含まれていません。
+
+**解決方法：** Enter を 1 回押してください。
+
+**行頭に `>` が表示され続け、コマンドが実行されない：**
+
+`<< 'EOF'` が終了記号を待っています。最初の行を手で入力してから全体を貼り付けた場合によく起こります。
+
+**解決方法：** `Ctrl+C` で取り消し、最初の行から全体を貼り付け直してください。
+
+## パート 5：モデルが文章を書けるようになる過程を見る（省略可）
+
+このステップには、パート 4 の「すべての保存バージョンを残す」で残したファイルが必要です。スクリプトはそのうち 10 個のバージョンを読み込み、同じ書き出しの続きを書かせます。これにより、各段階でモデルが何を学んだかがわかります。`minimind` フォルダで実行してください（約 1 分）。
+
+```bash
+cd ~/minimind && mkdir -p compare
+cat > ask_pretrain.py << 'EOF'
+# Show how the pretrained model learns: give every saved version the same sentence start and print how it continues.
+# Usage (run in the minimind folder): python ask_pretrain.py
+import argparse
+import torch
+from eval_llm import init_model
+from trainer.trainer_utils import setup_seed
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--versions', default='e0s0,e1s50,e1s200,e1s500,e1s1000,e1s2000,e1s5000,e1s10000,e1s20000,e1s39695', type=str)
+parser.add_argument('--prompts', default='The sky is blue because|Machine learning is|天空之所以是蓝色的，是因为', type=str)
+parser.add_argument('--max_new_tokens', default=60, type=int)
+parser.add_argument('--hidden_size', default=768, type=int)
+parser.add_argument('--num_hidden_layers', default=8, type=int)
+parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+args = parser.parse_args()
+args.load_from, args.save_dir, args.use_moe = 'model', 'out', 0
+args.lora_weight, args.lora_rank, args.inference_rope_scaling = 'None', 16, False
+
+prompts = args.prompts.split('|')
+for v in args.versions.split(','):
+    args.weight = f'pretrain_{v}'
+    model, tokenizer = init_model(args)
+    print(f"===== {args.weight} =====")
+    for p in prompts:
+        setup_seed(42)
+        inputs = tokenizer(tokenizer.bos_token + p, return_tensors="pt").to(args.device)
+        out = model.generate(inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                             max_new_tokens=args.max_new_tokens, do_sample=True, temperature=0.7, top_p=0.9,
+                             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id)
+        text = tokenizer.decode(out[0][len(inputs["input_ids"][0]):], skip_special_tokens=True)
+        print(f"{p} → {' '.join(text.split())}")
+    print()
+    del model
+EOF
+python ask_pretrain.py > compare/pretrain_progress.txt; cat compare/pretrain_progress.txt
+```
+
+次の表は、そのうち 5 つのバージョンの出力です。中国語の書き出しは「空が青いのは…だからです」という意味です。
+
+|バージョン|「The sky is blue because…」|「天空之所以是蓝色的，是因为…」|
+|---|---|---|
+|学習前|複数の言語が混ざった意味のない文字列。例：`塑料�我将 np通信以确保…`|意味のない文字列。例：`comprehen�Google控制�风险的核…`|
+|50 ステップ|句読点と最も頻出する漢字だけ：`，、，，。，，，的，，，和…`|同じく句読点だけ|
+|1,000 ステップ|`with the number of the value of the raling the the e. … $2 $2 ) ( 6$$ 3 \text{x )`|「他有很多高。在此，我们仍然可能很有多少？…」（単語にはなっているが意味は通らない）|
+|5,000 ステップ|"it's not a good day. The sky is blue because it's not a good day."|「…是因为太阳光线的散射和折射的影响，是因为大气层中的热量是固体（例如水）…」（太陽光の散乱と屈折に触れるが、大気中の熱は固体だとも述べている）|
+|39,695 ステップ（最終版）|"it's not about the same thing. It's a beautiful blue moon, and it's a beautiful blue moon, and…"|「…是因为天空的颜色是由大气层中的气体和尘埃组成的。当太阳照射在地平线上时，太阳光线被大气层中的气」（空の色は大気中の気体と塵でできていると述べている）|
+
+この表から 3 つのことがわかります。
+
+- **モデルは段階的に学ぶ**：最初に頻出の記号、次に単語、その次に文法を覚え、最後にようやく事実に近づきます。5,000 ステップの時点で、中国語の回答はすでに太陽光の散乱に触れています
+- **英語より中国語の上達が早い**：学習データの大半が中国語だからです
+- **事前学習だけのモデルは続きを書くだけで、同じ内容を繰り返しがち**（a beautiful blue moon…）。質問に答えられるようにするには、次に指示チューニングが必要です
+
+## パート 6：作者の学習済み対話モデルをダウンロードする
+
+事前学習したモデルは文章の続きを書けますが、まだ対話はできません。質問に答えられるようにするには指示チューニング（SFT）が必要で、README の見積もりでは mini データと RTX 3090 で約 1.1 時間かかります。ここでは自分で実行せず、作者の完成した対話モデルをダウンロードして、ファインチューニングの出発点にします。
+
+```bash
+cd ~/minimind
+hf download jingyaogong/minimind-3-pytorch full_sft_768.pth --local-dir ./out
+```
+
+ファイルは 138MB で、約 6 秒でダウンロードできます。
+
+![](../../img/tutorials-images/26.MiniMind/10.png)
+
+- この [PyTorch 形式のファイル](https://huggingface.co/jingyaogong/minimind-3-pytorch)は、Hugging Face の [minimind-3](https://huggingface.co/jingyaogong/minimind-3) と同じモデルで、形式だけが異なります。README によると、Transformers 版は通常この `full_sft` の重みから変換されています。PyTorch（`.pth`）形式を使うのは、MiniMind の LoRA スクリプトがこの形式しか読み込めないためです
+- 作者はより大きなデータセットでこのモデルを学習しているため、パート 4 で自分たちが学習したモデルより良い出発点になります
+
+**注意：** 以降のファインチューニングは作者の対話モデルから始めます。パート 4 で事前学習したモデルからではありません。
+
+## パート 7：自分のデータを準備する
+
+以下の形式で自分の Q&A データを用意し、`lora_glows.jsonl` として保存してください（ファイル名は変更できますが、以降のコマンドも合わせて変更してください）。このチュートリアルでは Glows.ai の FAQ を例に使うため、学習時間、loss、回答は本文の数値と異なります。
+
+### 1. 学習データの形式
+
+LoRA の学習データは、MiniMind の指示チューニングと同じ対話形式です。1 行が 1 つの対話で、ユーザーの質問とアシスタントの回答を含みます。以下は、例として使う `lora_glows.jsonl` 67 行のうちの 2 行です。
+
+```json
+{"conversations": [{"role": "user", "content": "Can Snapshots be exported?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Is there a minimum amount for online top-ups?"}, {"role": "assistant", "content": "Yes. The minimum online top-up is 10 USD, in increments of 10 USD."}]}
+```
+
+ここでは **Glows.ai の公開 FAQ から 67 組の Q&A** をこの形式に変換しました。ファインチューニング後のモデルは学んだ内容を繰り返し答えるため、サービスの保証に関わる内容や頻繁に変わる内容は、あらかじめ除いておくことをおすすめします。
+
+パート 9 の 3 回目では、別のバージョンを使います。各回答を 3 回ずつ、それぞれ異なる聞き方の質問と組み合わせ、`lora_glows_rephrased.jsonl`（201 行）として保存したものです。こちらも先に用意し、後でまとめてアップロードしてください。以下はそのうちの 3 行です。
+
+```json
+{"conversations": [{"role": "user", "content": "Can Snapshots be exported?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Is it possible to export a Snapshot?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+{"conversations": [{"role": "user", "content": "Can I take my Snapshot out of Glows.ai and use it somewhere else?"}, {"role": "assistant", "content": "No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment."}]}
+```
+
+### 2. テスト問題と質問用スクリプト
+
+各バージョンを公平に比較するため、毎回同じ質問をして回答を保存します。`test_questions.txt` は自分のデータに関する質問に置き換え、原題と言い換えの質問をそれぞれ数問ずつ入れてください。例として使う 9 問は次の 3 種類です。
+
+- **FAQ の原題 3 問**：学習データの質問とまったく同じもの
+- **言い換えの質問 4 問**：FAQ にあるテーマだが、学習データにはない言い回しのもの
+- **FAQ 以外の質問 2 問**：RTX 4090 の 1 時間あたりの料金（FAQ データにはない）と、「空はなぜ青いのか」（一般知識をまだ覚えているかの確認）
+
+`test_questions.txt`：
+
+```text
+Can Snapshots be exported?
+Is there a minimum amount for online top-ups?
+Do I have root access?
+Can I download my snapshot to my own computer?
+What is the smallest amount I can top up?
+Can I install Docker myself on a Container machine?
+My SSH connection keeps dropping. What should I do?
+How much does an RTX 4090 cost per hour?
+Why is the sky blue?
+```
+
+`ask_faq.py` はモデルを読み込み（LoRA の有無を選択可能）、1 問ずつ質問して回答を表示します。常に最も確率の高い次のトークンを選ぶため、同じモデルなら毎回同じ回答になります。
+
+以下の内容を `ask_faq.py` として保存してください。
+
+```python
+# Ask the model the same list of questions and print Q/A pairs, to compare before and after fine-tuning.
+# Usage (run in the minimind folder):
+#   Before fine-tuning: python ask_faq.py
+#   After fine-tuning:  python ask_faq.py --lora_weight lora_glows
+import argparse
+import torch
+from eval_llm import init_model
+from trainer.trainer_utils import setup_seed
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--weight', default='full_sft', type=str)
+parser.add_argument('--lora_weight', default='None', type=str)
+parser.add_argument('--questions', default='test_questions.txt', type=str)
+parser.add_argument('--max_new_tokens', default=300, type=int)
+parser.add_argument('--hidden_size', default=768, type=int)
+parser.add_argument('--num_hidden_layers', default=8, type=int)
+parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+args = parser.parse_args()
+# Other settings required by eval_llm.init_model
+args.load_from, args.save_dir, args.use_moe = 'model', 'out', 0
+args.lora_rank, args.inference_rope_scaling = 16, False
+
+model, tokenizer = init_model(args)
+questions = [q.strip() for q in open(args.questions, encoding='utf-8') if q.strip()]
+title = f"{args.weight} + {args.lora_weight}" if args.lora_weight != 'None' else args.weight
+print(f"===== Model: {title} =====\n")
+for q in questions:
+    setup_seed(42)
+    prompt = tokenizer.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer(prompt, return_tensors="pt").to(args.device)
+    out = model.generate(inputs=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                         max_new_tokens=args.max_new_tokens, do_sample=False, repetition_penalty=1.1,
+                         pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id)
+    answer = tokenizer.decode(out[0][len(inputs["input_ids"][0]):], skip_special_tokens=True).strip()
+    print(f"Q: {q}\nA: {answer}\n")
+```
+
+### 3. インスタンスにアップロードする
+
+**自分のパソコン**から、ファイルをインスタンスに転送します。`<port>` と `<host>` は、`Access` タブの SSH コマンドにある値に置き換えてください。
+
+```bash
+scp -P <port> lora_glows.jsonl lora_glows_rephrased.jsonl root@<host>:~/minimind/dataset/
+scp -P <port> ask_faq.py test_questions.txt root@<host>:~/minimind/
+```
+
+## パート 8：ファインチューニング前の回答を記録する
+
+まず、ファインチューニングをしていない作者の対話モデルにテスト問題を答えさせ、比較の基準にします。
+
+```bash
+cd ~/minimind && mkdir -p compare
+python ask_faq.py > compare/faq_before.txt; cat compare/faq_before.txt
+```
+
+今回の例では、モデルの英語は流暢で、「空はなぜ青いのか」にもレイリー散乱を使って正しく答えました。しかし Glows.ai については何も知らず、自信たっぷりに誤った回答を作り出しました。
+
+- 「Can Snapshots be exported?」→ できると答え、Snapshot を「体を振動させる繊維の一種」と説明
+- 「How much does an RTX 4090 cost per hour?」→ 独自の計算式を作り、「1 時間 $750」と回答
+
+## パート 9：LoRA でファインチューニングする
+
+3 通りの設定で LoRA を 1 回ずつ実行しました。1 回約 1 分なので、いろいろ試して比較するのに向いています。
+
+### 1. 1 回目：穏やかな学習
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows.jsonl --lora_name lora_glows --epochs 30 --batch_size 8 --max_seq_len 512
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows > compare/faq_after_v1.txt; cat compare/faq_after_v1.txt
+```
+
+- `--data_path` は学習データのファイル、`--lora_name` は保存する LoRA の名前です
+- `--epochs 30` で 67 件のデータをそれぞれ 30 回読みます。`--batch_size 8` だと 1 エポックは 9 ステップ、デフォルトの 32 では 3 ステップしかありません
+- `--max_seq_len 512` は、学習時にモデルが一度に読む最大の長さ（トークン数）です。最も長い FAQ が約 300 トークンのため、デフォルトの 340 から増やして余裕を持たせました
+- 学習率はデフォルトの `1e-4` で、1 回の調整の大きさを決めます
+
+学習時間は **40 秒**でした。ログから、LoRA が学習したのは **0.393M パラメータ、モデル全体の 0.61%** だけだとわかります。（中国語の 3 行は MiniMind のプログラムが出力するもので、総パラメータ 64.305 M、LoRA パラメータ 0.393 M、LoRA の割合 0.61% を示しています。）loss は 2.74 から約 1.7 まで下がりました。
+
+![](../../img/tutorials-images/26.MiniMind/11.png)
+
+**結果**：モデルは FAQ の口調を覚え、「Yes.」「No.」で答え始め、プラットフォーム、インスタンスページ、Datadrive にも触れるようになりました。しかし事実はまだ誤りで、学習データとまったく同じ原題にも正しく答えられません。たとえば、Snapshot はエクスポート**できる**、最低チャージ額は「1000」だと答えました。
+
+### 2. 2 回目：強めの学習
+
+学習率を 10 倍（`1e-3`）に上げ、50 エポックに増やします。
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows.jsonl --lora_name lora_glows_v2 --epochs 50 --batch_size 8 --max_seq_len 512 --learning_rate 1e-3
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows_v2 > compare/faq_after_v2.txt; cat compare/faq_after_v2.txt
+```
+
+学習時間は約 **60 秒**で、loss はずっと速く下がり、最終的に **0.012** になりました。
+
+![](../../img/tutorials-images/26.MiniMind/12.png)
+
+学習率を上げると、11 エポック目で loss が 0.3 を下回ります。
+
+**結果**：原題 3 問はすべて正解で、FAQ と一字一句同じでした。たとえば「No. Snapshots use an internal format of the Glows.ai platform and cannot be exported directly at the moment.」です。RTX 4090 の料金についても数字を作り出さず、「Please refer to the platform page for current pay-as-you-go prices.」と答えました。ただし、言い換えの質問は大半がまだ不正解で、「空はなぜ青いのか」には答えられなくなり、意味の通らない文を出力するだけでした。
+
+### 3. 3 回目：強めの学習に異なる聞き方を追加
+
+各回答について、異なる聞き方の質問を自分で 2 つずつ追加し、原題と合わせて `lora_glows_rephrased.jsonl` として保存してください（形式はパート 7 を参照）。
+
+高めの学習率はそのままに、学習データを `lora_glows_rephrased.jsonl`（各回答に 3 通りの聞き方を組み合わせたもの）に切り替え、20 エポックで実行します。
+
+```bash
+cd ~/minimind/trainer
+time python train_lora.py --data_path ../dataset/lora_glows_rephrased.jsonl --lora_name lora_glows_v3 --epochs 20 --batch_size 8 --max_seq_len 512 --learning_rate 1e-3
+cd ~/minimind
+python ask_faq.py --lora_weight lora_glows_v3 > compare/faq_after_v3.txt; cat compare/faq_after_v3.txt
+```
+
+学習時間は約 **59 秒**で、loss は最終的に 0.02〜0.06 でした。
+
+![](../../img/tutorials-images/26.MiniMind/13.png)
+
+**結果**：原題 3 問は引き続き正解で、**言い換えの質問は 4 問中 2 問に正解**しました。たとえば「My SSH connection keeps dropping. What should I do?」には、FAQ にある keepalive の設定を、`ssh -o ServerAliveInterval=30 …` のコマンドまで含めて答えました。しかし、選ぶ FAQ の項目を間違えると、回答はまったく無関係になります。「What is the smallest amount I can top up?」には、対応 OS を答えました。FAQ 以外の質問にも、いずれかの FAQ の回答を当てはめます。「空はなぜ青いのか」には、パートナーの料金設定について答えました。
+
+### 4. 各バージョンの比較
+
+|項目|前|1 回目|2 回目|3 回目|
+|---|---|---|---|---|
+|学習データ|–|67 件|67 件|201 件（各 3 通りの聞き方）|
+|学習率、エポック数|–|1e-4、30 エポック|1e-3、50 エポック|1e-3、20 エポック|
+|学習時間|–|40 秒|60 秒|59 秒|
+|最終 loss|–|約 1.7|約 0.01|約 0.02〜0.06|
+|FAQ の原題（3 問）|0 問正解|0 問正解|3 問正解|3 問正解|
+|言い換えの質問（4 問）|0 問正解|0 問正解|1 問が部分的に正解|2 問正解|
+|RTX 4090 の料金（データになし）|$750 と創作|料金を創作|プラットフォームのページを案内|プラットフォームのページを案内|
+|空はなぜ青いのか|正解|おおむね正解、文が少し乱れる|意味不明|FAQ の内容を回答|
+
+**注意：** 言い換えのテスト問題 4 問は私たちが作成したもので、学習用の言い換えデータと書き方が近く、問題数も多くありません。数値は参考程度にとどめ、厳密な評価とは考えないでください。
+
+### ファインチューニングでよくある問題
+
+**ファインチューニング後、FAQ の原題にも正しく答えられない：**
+
+学習が不足しています（学習率が低すぎる、エポック数が少なすぎる）。
+
+**解決方法：** 2 回目、3 回目の設定を参考にしてください。
+
+## パート 10：結果を分析する
+
+- **LoRA ファインチューニングは速くて安価です。** RTX 4090 で 1 回約 1 分以内、学習するのはモデルの 0.61% のパラメータだけです
+- **今回の設定では、0.064B のモデルでも口調を学び、原題を暗記できます**。ただし、同じ質問でも言い方が変わると、安定して答えられません。3 回目の動作は「最も似た FAQ を 1 つ選んで答える」のに近く、選び間違えることもあります
+- **FAQ を強く学習させるほど、元の一般知識が失われます。** 2 回目と 3 回目のあとは、空が青い理由を答えられなくなりました
+- **1 回目と 2 回目では 2 つの設定を同時に変えています**（学習率とエポック数）。そのため、どちらの影響が大きいかは断定できません
+
+正しい事実を答えるサポートアシスタントを作るなら、通常はナレッジベース（検索）のほうが適しています。モデルが正しい FAQ の項目を探してから答え、回答を更新するときも文書を直すだけで、再学習は不要です。より大きなモデルをファインチューニングする方法も一般的ですが、このチュートリアルでは検証していません。
+
+## パート 11：README との違い
+
+MiniMind の README のコマンドをそのまま Glows.ai で実行すると、以下の状況になります。このチュートリアルのコマンドではすべて調整済みです。
+
+|README の書き方|実際の状況|このチュートリアルでの対応|
+|---|---|---|
+|コマンドはすべて `python`|VLLM 0.26 イメージには `python3` と `python3.12` しかなく、`command not found` になる|`python` のショートカットを作成（パート 2）|
+|`train_pretrain.py` はデフォルトで 2 エポック|README に書かれた学習時間は 1 エポックのもの|`--epochs 1` を追加（パート 4）|
+|1,000 ステップごとに保存し、前のバージョンを上書き|学習中の変化を確認できない|`--keep_history` オプションを追加して全バージョンを残す（パート 4、省略可）|
+|事前学習のあとに指示チューニング（SFT）を行う|README の見積もりでは RTX 3090 で約 1.1 時間|作者の対話モデルを直接ダウンロード（パート 6）|
+|`train_lora.py` のデフォルトは batch size 32、10 エポック、学習率 1e-4|67 件のデータでは 1 エポックが 3 ステップしかなく、ほとんど学習できない|batch size 8 にし、学習率とエポック数を調整（パート 9）|
+
+## パート 12：インスタンスを解放する
+
+ここまでの手順で、自分のデータを使って言語モデルをファインチューニングできました。パート 4、5 も行った場合は、モデルをゼロから学習する体験もでき、これほど小さなモデルに何が学べて何が学べないのかがわかったはずです。
+
+インスタンスを解放すると、ディスク上のファイルは削除されます。解放する前に、残したいものをダウンロードしてください。**自分のパソコン**で実行します。
+
+```bash
+scp -P <port> -r root@<host>:~/minimind/compare ./minimind_compare
+```
+
+- モデルファイルやデータセットをプラットフォームに残したい場合は、Datadrive に保存すれば、新しいインスタンスの作成時にマウントして使えます
+- インストール済みのパッケージと環境を残したい場合は、`Take Snapshot` をクリックします。次回この Snapshot からインスタンスを作成すれば、設定し直す必要はありません
+- `Release` をクリックすると課金が止まります。Glows.ai は秒単位の課金で、インスタンスが実際に稼働した時間だけ課金されます
+
+## お問い合わせ
+
+Glows.ai の利用中に質問やご意見がある場合は、email、Discord、Line からお問い合わせください。
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

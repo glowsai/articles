@@ -1,0 +1,564 @@
+---
+id: unsloth_studio_qwen35_text_to_sql_l40s
+title: "How to Fine-Tune Qwen3.5-9B for Text-to-SQL with Unsloth Studio on a Single L40S (Tested on Glows.ai)"
+date: "2026-12-30 19:00"
+description: "Fine-tune Qwen3.5-9B for text-to-SQL with Unsloth Studio on a Glows.ai L40S virtual machine: fix the dataset's column mapping, train with LoRA, compare the base and fine-tuned models, and export a LoRA adapter and a GGUF file. In our test, 30 steps took about 7 minutes and about 24 GB of GPU memory."
+tags:
+  - Tutorial
+meta_title: 'Unsloth Studio: Fine-Tune Qwen3.5-9B for Text-to-SQL | Glows.ai'
+meta_description: 'Learn how to fine-tune Qwen3.5-9B for text-to-SQL with Unsloth Studio on a Glows.ai L40S, compare it with the base model, and export a LoRA adapter and a GGUF file.'
+---
+
+This tutorial shows how to fine-tune Qwen3.5-9B to turn plain-English questions into SQL, using [Unsloth Studio](https://unsloth.ai) on a [Glows.ai](https://glows.ai) L40S virtual machine. After installing Studio, you train, test and export the model in your browser, without writing training code.
+
+In our test, 30 training steps took about 7 minutes and used about 24 GB of the L40S's 48 GB of GPU memory. After training, the model answered with a single SQL query instead of SQL plus a long explanation. The exported GGUF file loaded in Studio's chat and generated about 208 tokens per second.
+
+This tutorial covers:
+
+- Creating an L40S virtual machine on Glows.ai
+- Connecting over SSH with port forwarding
+- Installing and starting Unsloth Studio
+- Choosing the model, method and dataset
+- Fixing the dataset's column mapping
+- Training and monitoring the run
+- Comparing the base and fine-tuned models in Chat
+- Exporting the model as a LoRA adapter and as a GGUF file
+- Checking disk usage and releasing the instance
+
+## Introduction to Unsloth Studio
+
+Unsloth Studio is a web interface from Unsloth for fine-tuning, chatting with and exporting open models. It runs on your own machine and wraps Unsloth's training library and llama.cpp in one app: you pick a model and a dataset, watch the loss as it trains, compare the result with the original model in a chat window, and export it.
+
+This tutorial fine-tunes [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B) on [gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql), an Apache-2.0 dataset of 100,000 training examples. Each example has a table schema, a question and the SQL query that answers it.
+
+The environment used in this tutorial:
+
+| Item | Version or spec |
+| --- | --- |
+| GPU | NVIDIA L40S PCIe, 48 GB |
+| vCPU, memory, disk | 12 vCPUs, 80 GB, 200 GB |
+| Image | Ubuntu 24.04 Docker NV580 (img-5yp65oq8), NVIDIA driver 580 preinstalled |
+| Unsloth Studio | v0.1.934-beta (Unsloth 2026.12.8), with Python 3.13 and PyTorch 2.13.0+cu130 installed by Studio |
+| Model | unsloth/Qwen3.5-9B |
+| Dataset | gretelai/synthetic_text_to_sql |
+
+## Prerequisites
+
+- Most of the time goes to installing Unsloth Studio, and how long it takes depends on download speed. In our test, training, comparing and exporting took about 25 minutes after the install
+- The L40S virtual machine costs 0.830 Credit/h
+- A Hugging Face token is optional. In our test, the 19 GB model downloaded at about 87 MB/s without one
+- A computer with a terminal and a web browser, to connect to the virtual machine
+
+## Part 1: Create a Virtual Machine on Glows.ai
+
+### 1. Create an Instance
+
+Click `Create New` to start creating an instance:
+
+1. For `GPU Model`, select **NVIDIA L40S PCIe** (48 GB VRAM, 12 vCPUs, 80 GB memory, 200 GB storage)
+2. On the `Official` tab, set `Type` to `Virtual Machine` and select the **Ubuntu 24.04 Docker NV580** image (img-5yp65oq8). This image comes with NVIDIA driver 580 preinstalled
+3. Click `Complete Checkout`. The price is 0.830 Credit/h
+
+![](../../img/tutorials-images/28.Unsloth-Studio/01.png)
+
+**Note:** This tutorial was tested on a virtual machine. We did not test Unsloth Studio on a container instance.
+
+### 2. Find the Connection Details
+
+Once the instance is running, open it in `My Instances`. The `Access` tab shows the SSH command and password. The login user for this image is `glows`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/02.png)
+
+## Part 2: Connect with SSH Port Forwarding
+
+Unsloth Studio only listens on the virtual machine's own address (127.0.0.1), so it is not exposed to the internet. To open it in your browser, connect with an SSH tunnel that forwards a port on your computer to the same port on the virtual machine.
+
+On **your own computer**, take the SSH command from `My Instances` and add `-L 8000:localhost:8000` (replace `<PORT>` and `<HOST>` with your instance's values):
+
+```bash
+ssh -L 8000:localhost:8000 -p <PORT> glows@<HOST>
+```
+
+Enter the password shown in `My Instances`. It is also your `sudo` password on this virtual machine.
+
+While this SSH session is open, `http://localhost:8000` in your browser reaches port 8000 on the virtual machine. Keep this terminal open whenever you use Studio.
+
+### Common Issues When Connecting
+
+**The tunnel doesn't work after running `ssh -L` inside the virtual machine:**
+
+The `-L` option has to be on the command that connects from your computer to the virtual machine.
+
+**Fix:** Exit the virtual machine, then connect again from your own computer with the command above.
+
+**The terminal shows `channel 3: open failed: connect failed: Connection refused`:**
+
+Your browser tried to open `localhost:8000` while nothing on the virtual machine was listening on port 8000.
+
+**Fix:** Start Unsloth Studio (Part 4), then refresh the browser. The message is harmless.
+
+**The login shows `bind [127.0.0.1]:8000: Address already in use` and `Could not request local forwarding`:**
+
+Another program on your computer already uses port 8000. In our test, it was an older SSH session with the same tunnel that was still open. You are still logged in, but this session has no tunnel.
+
+**Fix:** Close the other session and connect again. To see what uses the port, run `lsof -i :8000` on your own computer (macOS or Linux). Or forward a different local port, for example `ssh -L 8001:localhost:8000 -p <PORT> glows@<HOST>`, and open `http://localhost:8001`.
+
+## Part 3: Install Unsloth Studio
+
+### 1. Run the Installer
+
+In the SSH session, run the official installer:
+
+```bash
+curl -fsSL https://unsloth.ai/install.sh | sh
+```
+
+The installer detects the GPU and driver, creates its own Python 3.13 environment in `~/.unsloth/studio/unsloth_studio`, and installs PyTorch and Unsloth there. It does not change the system Python. In our test, it detected `NVIDIA L40S (sm_89)` and driver `580.126.09`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/03.png)
+
+The installer prints a few yellow warnings. None of them stop the install:
+
+| Warning | What it means |
+| --- | --- |
+| `using prebuilt llama.cpp (missing: cmake libcurl4-openssl-dev)` | Studio downloads a prebuilt llama.cpp with a CUDA backend instead of building it |
+| `bubblewrap not installed` | Tool calls in Chat run without an OS sandbox. This tutorial turns tools off in Part 8 |
+| `whisper.cpp ... dictation is unavailable` | Only voice dictation is affected |
+
+### 2. Wait for the Install to Finish
+
+The last dependency step, `18/18 torchcodec`, downloads large CUDA libraries and can sit on the same line for a long time. To check that it is still working, open a second SSH session and run:
+
+```bash
+du -sh ~/.unsloth
+```
+
+If the size keeps growing, the download is still going. The finished install takes about 10.5 GB.
+
+The install is complete when you see `Unsloth Studio installed!` and the question `Start Unsloth Studio now? [Y/n]`. Type `n` and press Enter: Part 4 starts Studio on port 8000, to match the SSH tunnel.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/04.png)
+
+The installer also adds `~/.local/bin` to your `PATH` in `~/.bashrc`, so the `unsloth` command works in new SSH sessions.
+
+### Common Issues When Installing
+
+**The install seems stuck at `18/18 torchcodec`:**
+
+The installer is still downloading CUDA libraries. It shows no progress bar for this step.
+
+**Fix:** Wait, and check that `du -sh ~/.unsloth` keeps growing.
+
+**`unsloth: command not found` after the install:**
+
+Your current shell started before the installer changed `~/.bashrc`.
+
+**Fix:** Run `source ~/.bashrc`, or reconnect over SSH.
+
+## Part 4: Start Unsloth Studio and Sign In
+
+### 1. Start Studio
+
+In the SSH session with the tunnel from Part 2, run:
+
+```bash
+unsloth studio -p 8000
+```
+
+`-p 8000` must match the port in your `ssh -L` command. In our test, Studio was ready in about 8 seconds and printed `Unsloth Studio is running` with the address `http://127.0.0.1:8000`.
+
+The first time Studio starts, the log also shows `DEFAULT ADMIN ACCOUNT CREATED` with the username `unsloth`. Its first password is saved in `~/.unsloth/studio/auth/.bootstrap_password`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/05.png)
+
+**Note:** The installer also mentions `-H 0.0.0.0` and `--cloudflare` for remote access. These make Studio reachable from outside the virtual machine. This tutorial keeps Studio private and reaches it through the SSH tunnel instead.
+
+### 2. Open Studio and Set a Password
+
+On your own computer, open `http://localhost:8000` in a browser.
+
+The first time, Studio asks you to create a new password of at least 8 characters. In our test, it went straight to this page and did not ask for the first password from step 1.
+
+After you set the password, Studio shows the hardware it found. In our test, it showed the NVIDIA L40S with 44 GB of VRAM and 79 GB of system memory. Continue to the Chat page.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/06.png)
+
+### 3. Keep Studio Running After You Disconnect
+
+Studio started as in step 1 runs in the foreground of your SSH session, so it can stop when that session closes, for example when your computer goes to sleep during training. Run it in the background instead:
+
+1. In the session where Studio is running, press `Ctrl + C` to stop it
+2. Start it again in the background, with its log written to `~/studio.log`:
+
+```bash
+nohup unsloth studio -p 8000 > ~/studio.log 2>&1 &
+```
+
+The shell prints a job number and the process ID, for example `[1] 54152`.
+
+3. After about 15 seconds, check that it has started:
+
+```bash
+tail -n 5 ~/studio.log
+```
+
+When the log ends with `To stop Unsloth Studio: press Ctrl+C`, Studio is running.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/07.png)
+
+In our test, we then closed every SSH session. After connecting again with the `ssh -L` command from Part 2, Studio was still running:
+
+```bash
+pgrep -af unsloth
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/08.png)
+
+The browser opened Studio again without asking us to sign in, and our earlier training runs were still in `History`.
+
+To stop Studio later, find its process ID with `pgrep -af unsloth`, then run `kill <PID>`.
+
+### Common Issue When Signing In
+
+**Studio shows a different language:**
+
+Studio follows your browser's language.
+
+**Fix:** Click the settings icon at the bottom left, open `General`, and change `Display language`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/09.png)
+
+## Part 5: Choose the Model, Method and Dataset
+
+Click `Train` in the left sidebar. The `Configure` tab has three sections, and the `Run preview` panel on the right sums up what you chose.
+
+### 1. Model and Method
+
+1. In `Model`, search for `Qwen3.5-9B` and select `unsloth/Qwen3.5-9B`
+2. In `Method`, select `LoRA`. The Run preview should show `LoRA · 16-bit`
+3. Leave `HF token` as `Not set` and `Train as` as `Language model`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/10.png)
+
+Studio offers four methods:
+
+| Method | What it trains | Unsloth's minimum VRAM for a 9B model |
+| --- | --- | --- |
+| QLoRA (default) | A small adapter on a 4-bit copy of the model | 6.5 GB |
+| LoRA | A small adapter on the full 16-bit model | 24 GB |
+| Full fine-tune | All of the model's weights | Not listed |
+| Continued pretraining | The model on raw text, without chat turns | Not listed |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/11.png)
+
+The L40S has room for LoRA, which keeps the model in 16-bit instead of compressing it to 4-bit. In our test, LoRA training used about 22 to 24 GiB.
+
+### 2. Dataset
+
+1. In `Dataset`, search Hugging Face for `gretelai/synthetic_text_to_sql` and select it
+2. Keep `Subset` as `default`, `Train Split` as `train` and `Evaluation Split` as `None`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/12.png)
+
+### 3. Parameters
+
+In `Parameters`, keep `Simple` mode and set `Project Name` to `text-to-sql-lora`. Keep the defaults Studio filled in for Qwen3.5-9B:
+
+| Parameter | Value |
+| --- | --- |
+| Max Steps | 30 |
+| Batch | 2 × 4 = 8 examples per step |
+| Context | 2048 tokens |
+| Learning Rate | 0.001 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/13.png)
+
+30 steps × 8 examples covers only 240 of the 100,000 rows. That is enough to see the model change its output format, which is the goal of this tutorial. Studio notes that one full pass would take 12,500 steps.
+
+### Common Issue When Configuring
+
+**Method switches back to QLoRA:**
+
+In our test, after a finished run, the Train page reset `Method` to the default QLoRA, while the dataset settings stayed.
+
+**Fix:** Before you click `Start Training`, check that the Run preview shows `LoRA · 16-bit`.
+
+## Part 6: Fix the Column Mapping
+
+Studio guesses which dataset column is the question and which is the answer. For this dataset, the guess is wrong: it trains the model to write explanations of SQL instead of SQL. Check and fix the mapping before you start training.
+
+### 1. Check Studio's Guess
+
+In the Dataset section, click `View dataset`. The `Dataset Preview` shows each column with a role dropdown above it, and a box with Studio's guess:
+
+| Column | What it holds | Studio's guess |
+| --- | --- | --- |
+| `domain_description` | A sentence about the business area | System |
+| `sql_prompt` | The question in plain English | User |
+| `sql_explanation` | An explanation of the SQL | Assistant |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/14.png)
+
+The Assistant role is what the model learns to write, so with this guess the model would learn to explain SQL, not to write it.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/15.png)
+
+### 2. Set the Roles
+
+Change the dropdowns so the model sees the tables and the question, and learns to answer with the SQL:
+
+| Column | Role |
+| --- | --- |
+| `sql_context` (the `CREATE TABLE` and `INSERT` statements) | System |
+| `sql_prompt` | User |
+| `sql` | Assistant |
+| `domain_description` | None |
+| `sql_explanation` | None |
+
+Leave every other column as `None`. The guess box updates to `sql_prompt → User`, `sql_context → System` and `sql → Assistant`. Studio saves the mapping automatically, so you can close the preview.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/16.png)
+
+### 3. Check the Tokens
+
+Click `Preview tokens`. It shows how the first examples are fed to Qwen3.5-9B, with the trained tokens highlighted:
+
+- The system turn holds the `CREATE TABLE` statements, and the user turn holds the question
+- The assistant turn holds only the SQL query. In our first sample, 46 of 193 tokens (24%) were trained
+- The assistant turn starts with an empty `<think></think>` block. That is Qwen3.5's chat template with thinking off, and it is expected
+
+![](../../img/tutorials-images/28.Unsloth-Studio/17.png)
+
+If the highlighted part is an explanation in English instead of SQL, the mapping is still wrong.
+
+## Part 7: Train and Monitor
+
+### 1. Start Training
+
+Click `Start Training`. Studio opens the `Current Run` tab with a startup window that shows two downloads:
+
+- `Dataset`: 34 MB, done in seconds
+- `Model weights`: about 19 GB. In our test, it downloaded at about 87 MB/s and took about 4 minutes
+
+After the download, Studio loads the model, adds the LoRA adapters and prepares all 100,000 dataset rows before the first step. The status line at the top shows each stage, for example `Map 21% (21,000/100,000)`. From clicking Start Training to the end of the run took about 15 minutes in our test.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/18.png)
+
+You can minimize the startup window with the minimize (–) button to see the run behind it.
+
+### 2. Watch the Run
+
+The Current Run tab shows the step, loss and learning rate, a `GPU Monitor`, and charts of the training loss, gradient norm and learning rate.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/19.png)
+
+Our run, as Studio reported it:
+
+| Metric | Value |
+| --- | --- |
+| Training time | 6 min 49 s for 30 steps |
+| Loss | From 0.87 at step 1 to 0.20 at step 30 |
+| GPU memory | 18.5 GiB after loading the model, 21 to 24 GiB while training |
+| Settings shown in the config panel | LoRA rank 16, alpha 16, dropout 0, AdamW 8-bit optimizer, 5 warmup steps |
+
+The loss fell quickly in the first 5 steps and then levelled off around 0.2 to 0.3. The learning rate rose during the 5 warmup steps and then fell toward zero.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/20.png)
+
+When the run finishes, the status line shows `Training completed!` and the folder it saved to, in `~/.unsloth/studio/outputs/`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/21.png)
+
+### Common Issues When Training
+
+**Training takes several minutes to reach step 1:**
+
+Studio downloads the model on the first run and prepares every row of the dataset, even for a short run.
+
+**Fix:** Wait for the status line to show `Training in progress`. The model download happens only once.
+
+**The GPU Monitor shows 0% utilization:**
+
+The monitor shows a live sample. In our test it moved between 0% and 47% during training, while GPU memory stayed above 21 GiB and power rose to about 120 W.
+
+**Fix:** Check that the step counter is moving. To see the GPU directly, run `nvidia-smi` in another SSH session.
+
+## Part 8: Compare the Base and Fine-Tuned Models
+
+Studio's Compare mode sends the same message to the original model and your fine-tuned model, side by side.
+
+### 1. Open Compare Mode
+
+On the finished run, click `Compare in Chat`. Chat opens with `BASE MODEL` on the left and `FINE-TUNED` on the right, both with thinking off. Loading both models took about a minute in our test.
+
+### 2. Add the Table Schema and Turn Off Tools
+
+The model was trained with the table schema in the system turn, so give it a schema the same way:
+
+1. Click the panel icon at the top right to open `Run settings`
+2. In `System Prompt`, paste a schema. We used two made-up tables that are not in the dataset:
+
+```sql
+CREATE TABLE customers (customer_id INT, name VARCHAR(50), country VARCHAR(30)); CREATE TABLE orders (order_id INT, customer_id INT, order_date DATE, total DECIMAL(10,2));
+```
+
+3. In the message bar, turn off `Search` and `Tools`, so both models answer on their own
+
+### 3. Send a Question
+
+Send this message to both models:
+
+```text
+What is the total order amount for each country in 2024, sorted from highest to lowest?
+```
+
+The fine-tuned model answered with one line of SQL:
+
+```sql
+SELECT c.country, SUM(o.total) as total_amount FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE YEAR(o.order_date) = 2024 GROUP BY c.country ORDER BY total_amount DESC;
+```
+
+|  | Base model | Fine-tuned model |
+| --- | --- | --- |
+| Answer | An intro sentence, the SQL in a code block, then a bulleted explanation | The SQL query only |
+| SQL correct | Yes | Yes |
+| Speed in Compare mode | 16.5 tokens/s | 6.3 tokens/s |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/22.png)
+
+Both queries are correct. After 30 steps, the change is in the format of the answer: the fine-tuned model returns only SQL, which is easier to pass straight to a database or another program. One question is a spot check, not an accuracy test. To measure accuracy, train longer and set an `Evaluation Split`. We did not test this.
+
+The fine-tuned model was slower in Compare mode. Here Studio runs it as the original model plus an unmerged LoRA adapter, with both models loaded at once. The GGUF export in Part 9 ran much faster.
+
+### Common Issue When Comparing
+
+**The base model searches the web instead of answering:**
+
+In our test, `Search` and `Tools` were on. The base model searched for SQL tutorials and asked to open a web page.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/23.png)
+
+**Fix:** Click `Deny`, turn off `Search` and `Tools` in the message bar, then click the regenerate icon under the answer.
+
+## Part 9: Export the Model
+
+On the finished run, click `Export Model`. The Export page has the training run and checkpoint already selected, and three export methods:
+
+| Method | What you get | Use it when |
+| --- | --- | --- |
+| Merged Model | The full 16-bit model with the adapter merged in | You serve the model with a tool that loads Hugging Face models |
+| LoRA Only | Only the adapter files | You keep the base model and load the adapter on top |
+| GGUF / Llama.cpp | A quantized single-file model | You run it with llama.cpp or other local runners |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/24.png)
+
+This part exports a LoRA adapter and a GGUF file, then tests the GGUF file in Chat.
+
+### 1. Export the LoRA Adapter
+
+1. Select `LoRA Only` and keep `Adapter (safetensors)`. Studio estimates about 204 MB
+2. Click `Export Model`, choose `Save Locally` and keep the suggested folder
+3. Click `Start Export`
+
+The export took 35 seconds in our test. The adapter is saved in `~/.unsloth/studio/exports/`, in a folder ending in `-adapter`, and takes 214 MB on disk. To use it, load it on top of `unsloth/Qwen3.5-9B`.
+
+![](../../img/tutorials-images/28.Unsloth-Studio/25.png)
+
+### 2. Export a GGUF File
+
+1. Select `GGUF / Llama.cpp` and keep `Export target` as `Full model`. Studio merges the adapter into the model, then quantizes it
+2. Under `Quantization Levels`, select `Q4_K_M` (about 5.8 GB). Studio marks it as recommended. The options range from IQ2_XXS (about 2.5 GB) to F16 (about 19 GB)
+3. Leave `Importance matrix (imatrix)` off
+4. Click `Export Model`, choose `Save Locally`, then click `Start Export`
+
+![](../../img/tutorials-images/28.Unsloth-Studio/26.png)
+
+The export log shows three stages: merging the adapter into a 16-bit model, converting it to a bf16 GGUF file, and quantizing that to Q4_K_M. The log estimates at least 16 minutes. In our test, the whole export took 5 minutes 21 seconds, of which merging took 1 minute 24 seconds.
+
+The result is a folder in `~/.unsloth/studio/exports/` ending in `-GGUF`, 6.3 GB in total, with two files:
+
+- `Qwen3.5-9B.Q4_K_M.gguf`: the model
+- `Qwen3.5-9B.BF16-mmproj.gguf`: a projector file that llama.cpp uses for image input. Text-only use does not need it
+
+![](../../img/tutorials-images/28.Unsloth-Studio/27.png)
+
+The log also says Studio placed an Ollama `Modelfile` in the same folder. We did not test it with Ollama.
+
+### 3. Test the GGUF File in Chat
+
+1. Click `New chat`, then click the model name in the message bar
+2. Under `Exported`, select the export marked `Q4_K_M`. The message bar shows `GGUF · Q4_K_M` when it has loaded
+3. Keep the schema in `System Prompt` and keep `Search` and `Tools` off
+
+![](../../img/tutorials-images/28.Unsloth-Studio/28.png)
+
+We asked a new question:
+
+```text
+Which customers placed more than 3 orders in 2024? Show their names and order counts.
+```
+
+The GGUF model answered with SQL only, at 207.8 tokens per second:
+
+```sql
+SELECT c.name, COUNT(o.order_id) AS order_count FROM customers c INNER JOIN orders o ON c.customer_id = o.customer_id AND YEAR(o.order_date) = 2024 GROUP BY c.name HAVING order_count > 3;
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/29.png)
+
+The query works, with one flaw: it groups by `name`, so two customers with the same name would be counted together. Grouping by `customer_id` and `name` avoids that.
+
+### Common Issues When Exporting
+
+**The GGUF log says `Cache check failed: tokenizer.model not found in local cache`:**
+
+The export checks its cache for a tokenizer file and doesn't find it. In our test, it continued and finished normally after this message.
+
+**Fix:** None needed. Wait for `Export finished successfully`.
+
+**The GGUF export looks stuck at 15%:**
+
+The progress bar stays at 15% while the merging and conversion stages run.
+
+**Fix:** Scroll down to `Export output` and follow the log there.
+
+## Part 10: Check Disk Usage and Release the Instance
+
+### 1. Check Disk Usage
+
+To see how much space Studio, the model and the exports use, run:
+
+```bash
+df -h ~
+du -sh ~/.unsloth ~/.cache/huggingface
+du -sh ~/.unsloth/studio/exports/*
+```
+
+After everything in this tutorial, our virtual machine used 44 GB of its 197 GB disk:
+
+| Folder | Size | What it holds |
+| --- | --- | --- |
+| `~/.cache/huggingface` | 19 GB | The Qwen3.5-9B model and the dataset |
+| `~/.unsloth` | 17 GB | Studio (about 10.5 GB), training outputs and exports |
+| GGUF export folder | 6.3 GB | Part of `~/.unsloth` |
+| LoRA export folder | 214 MB | Part of `~/.unsloth` |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/30.png)
+
+We measured this after the exports finished. While the GGUF export runs, it also writes a merged 16-bit model and a bf16 GGUF file, which Studio then deletes, so leave extra free space. The 200 GB disk of the L40S virtual machine was more than enough.
+
+### 2. Release the Instance
+
+When you're done, release the instance in `My Instances`. Instances are billed for as long as they are running.
+
+**Note:** Releasing the instance also deletes Studio, the downloaded model, your training runs and your exports. Copy any files you want to keep to your own computer first, for example with `scp`.
+
+## Contact Us
+
+If you have any questions or suggestions while using Glows.ai, feel free to contact us via email, Discord, or Line.
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

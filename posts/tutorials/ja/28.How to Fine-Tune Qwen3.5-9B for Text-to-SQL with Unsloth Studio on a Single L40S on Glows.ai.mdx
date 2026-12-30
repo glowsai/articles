@@ -1,0 +1,564 @@
+---
+id: unsloth_studio_qwen35_text_to_sql_l40s
+title: "Unsloth Studio で Qwen3.5-9B を Text-to-SQL 向けに L40S 1 枚でファインチューニングする方法（Glows.ai で実測）"
+date: "2026-12-30 19:00"
+description: "Glows.ai の L40S 仮想マシンで Unsloth Studio を使い、Qwen3.5-9B を Text-to-SQL 向けにファインチューニングします。データセットの列マッピングを修正して LoRA で学習し、元のモデルとファインチューニング後のモデルを比較して、LoRA アダプターと GGUF ファイルを書き出します。実測では、30 ステップに約 7 分、GPU メモリは約 24 GB でした。"
+tags:
+  - Tutorial
+meta_title: 'Unsloth Studio：Qwen3.5-9B を Text-to-SQL 向けにファインチューニング｜Glows.ai'
+meta_description: 'Glows.ai の L40S で Unsloth Studio を使って Qwen3.5-9B を Text-to-SQL 向けにファインチューニングし、元のモデルと比較して、LoRA アダプターと GGUF ファイルを書き出す方法を解説します。'
+---
+
+このチュートリアルでは、[Glows.ai](https://glows.ai) の L40S 仮想マシンで [Unsloth Studio](https://unsloth.ai) を使い、Qwen3.5-9B をファインチューニングして、英語の質問を SQL に変換できるようにする方法を解説します。Studio をインストールしたあとは、学習、テスト、書き出しをすべてブラウザで行えるので、学習用のコードを書く必要はありません。
+
+実測では、30 ステップの学習に約 7 分かかり、L40S の GPU メモリ 48 GB のうち約 24 GB を使いました。学習後のモデルは、SQL に長い説明を付けるのではなく、SQL クエリ 1 つだけで答えるようになりました。書き出した GGUF ファイルは Studio の Chat で読み込め、毎秒約 208 トークンを生成しました。
+
+このチュートリアルの内容は以下のとおりです。
+
+- Glows.ai で L40S 仮想マシンを作成する
+- ポートフォワーディング付きの SSH で接続する
+- Unsloth Studio をインストールして起動する
+- モデル、学習方法、データセットを選ぶ
+- データセットの列マッピングを修正する
+- 学習を実行して監視する
+- Chat で元のモデルとファインチューニング後のモデルを比較する
+- モデルを LoRA アダプターと GGUF ファイルとして書き出す
+- ディスク使用量を確認してインスタンスを解放する
+
+## Unsloth Studio の紹介
+
+Unsloth Studio は Unsloth が提供する Web インターフェースで、オープンモデルのファインチューニング、チャット、書き出しができます。自分のマシン上で動き、Unsloth の学習ライブラリと llama.cpp を 1 つのアプリにまとめています。モデルとデータセットを選び、学習中の loss を確認し、結果を元のモデルとチャット画面で比べてから書き出す、という流れで使います。
+
+このチュートリアルでは、[Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B) を [gretelai/synthetic_text_to_sql](https://huggingface.co/datasets/gretelai/synthetic_text_to_sql) でファインチューニングします。このデータセットは Apache-2.0 ライセンスで、学習用のサンプルが 100,000 件あります。各サンプルには、テーブルのスキーマ、質問、その質問に答える SQL クエリが含まれています。
+
+このチュートリアルで使用した環境：
+
+| 項目 | バージョン・スペック |
+| --- | --- |
+| GPU | NVIDIA L40S PCIe、48 GB |
+| vCPU、メモリ、ディスク | 12 vCPUs、80 GB、200 GB |
+| イメージ | Ubuntu 24.04 Docker NV580（img-5yp65oq8）、NVIDIA ドライバー 580 がプリインストール済み |
+| Unsloth Studio | v0.1.934-beta（Unsloth 2026.12.8）。Python 3.13 と PyTorch 2.13.0+cu130 は Studio がインストール |
+| モデル | unsloth/Qwen3.5-9B |
+| データセット | gretelai/synthetic_text_to_sql |
+
+## 事前準備
+
+- 時間の大半は Unsloth Studio のインストールにかかり、その長さはダウンロード速度によって変わります。実測では、インストール後の学習、比較、書き出しに約 25 分かかりました
+- L40S 仮想マシンの料金は 0.830 Credit/h です
+- Hugging Face トークンは任意です。実測では、トークンなしで 19 GB のモデルを約 87 MB/s でダウンロードできました
+- 仮想マシンに接続するための、ターミナルと Web ブラウザがあるコンピューター
+
+## パート 1：Glows.ai で仮想マシンを作成する
+
+### 1. インスタンスを作成する
+
+`Create New` をクリックしてインスタンスの作成を始めます。
+
+1. `GPU Model` で **NVIDIA L40S PCIe**（48 GB VRAM、12 vCPUs、80 GB メモリ、200 GB ストレージ）を選びます
+2. `Official` タブで `Type` を `Virtual Machine` にし、**Ubuntu 24.04 Docker NV580** イメージ（img-5yp65oq8）を選びます。このイメージには NVIDIA ドライバー 580 がプリインストールされています
+3. `Complete Checkout` をクリックします。料金は 0.830 Credit/h です
+
+![](../../img/tutorials-images/28.Unsloth-Studio/01.png)
+
+**注意：** このチュートリアルは仮想マシンで実測しました。コンテナインスタンスでの Unsloth Studio の動作はテストしていません。
+
+### 2. 接続情報を確認する
+
+インスタンスが起動したら、`My Instances` で開きます。`Access` タブに SSH コマンドとパスワードが表示されます。このイメージのログインユーザーは `glows` です。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/02.png)
+
+## パート 2：SSH ポートフォワーディングで接続する
+
+Unsloth Studio は仮想マシン自身のアドレス（127.0.0.1）でしか待ち受けないため、インターネットには公開されません。ブラウザで開くには、自分のコンピューターのポートを仮想マシンの同じポートに転送する SSH トンネルで接続します。
+
+**自分のコンピューター**で、`My Instances` の SSH コマンドに `-L 8000:localhost:8000` を追加して実行します（`<PORT>` と `<HOST>` は自分のインスタンスの値に置き換えてください）。
+
+```bash
+ssh -L 8000:localhost:8000 -p <PORT> glows@<HOST>
+```
+
+`My Instances` に表示されているパスワードを入力します。このパスワードは、この仮想マシンでの `sudo` のパスワードでもあります。
+
+この SSH セッションが開いている間は、ブラウザで `http://localhost:8000` を開くと仮想マシンのポート 8000 につながります。Studio を使うときは、このターミナルを開いたままにしてください。
+
+### 接続でよくある問題
+
+**仮想マシンの中で `ssh -L` を実行してもトンネルが動かない：**
+
+`-L` オプションは、自分のコンピューターから仮想マシンに接続するコマンドに付ける必要があります。
+
+**解決方法：** 仮想マシンからいったんログアウトし、上のコマンドで自分のコンピューターからもう一度接続してください。
+
+**ターミナルに `channel 3: open failed: connect failed: Connection refused` と表示される：**
+
+仮想マシンのポート 8000 でまだ何も待ち受けていないときに、ブラウザが `localhost:8000` を開こうとしました。
+
+**解決方法：** Unsloth Studio を起動（パート 4）してから、ブラウザを再読み込みしてください。このメッセージ自体は無害です。
+
+**ログイン時に `bind [127.0.0.1]:8000: Address already in use` と `Could not request local forwarding` が表示される：**
+
+自分のコンピューターで、ほかのプログラムがすでにポート 8000 を使っています。実測では、同じトンネルを張った古い SSH セッションが開いたままでした。ログイン自体はできていますが、このセッションにはトンネルがありません。
+
+**解決方法：** もう一方のセッションを閉じて、もう一度接続してください。ポートを使っているプログラムを調べるには、自分のコンピューター（macOS または Linux）で `lsof -i :8000` を実行します。または、`ssh -L 8001:localhost:8000 -p <PORT> glows@<HOST>` のように別のローカルポートを転送し、`http://localhost:8001` を開いてください。
+
+## パート 3：Unsloth Studio をインストールする
+
+### 1. インストーラーを実行する
+
+SSH セッションで、公式のインストーラーを実行します。
+
+```bash
+curl -fsSL https://unsloth.ai/install.sh | sh
+```
+
+インストーラーは GPU とドライバーを検出し、`~/.unsloth/studio/unsloth_studio` に専用の Python 3.13 環境を作って、そこに PyTorch と Unsloth をインストールします。システムの Python は変更しません。実測では、`NVIDIA L40S (sm_89)` とドライバー `580.126.09` が検出されました。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/03.png)
+
+インストーラーは黄色の警告をいくつか表示しますが、どれもインストールを止めるものではありません。
+
+| 警告 | 意味 |
+| --- | --- |
+| `using prebuilt llama.cpp (missing: cmake libcurl4-openssl-dev)` | Studio は llama.cpp をビルドせず、CUDA バックエンド付きのビルド済み llama.cpp をダウンロードします |
+| `bubblewrap not installed` | Chat のツール呼び出しが OS のサンドボックスなしで実行されます。このチュートリアルではパート 8 でツールをオフにします |
+| `whisper.cpp ... dictation is unavailable` | 影響を受けるのは音声入力だけです |
+
+### 2. インストールの完了を待つ
+
+最後の依存関係のステップ `18/18 torchcodec` では大きな CUDA ライブラリをダウンロードするため、同じ行のまま長く止まって見えることがあります。まだ動いているか確認するには、2 つ目の SSH セッションを開いて次を実行します。
+
+```bash
+du -sh ~/.unsloth
+```
+
+サイズが増え続けていれば、ダウンロードは続いています。インストール完了後のサイズは約 10.5 GB です。
+
+`Unsloth Studio installed!` と `Start Unsloth Studio now? [Y/n]` という質問が表示されたら、インストールは完了です。`n` を入力して Enter キーを押してください。パート 4 で、SSH トンネルに合わせてポート 8000 で Studio を起動します。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/04.png)
+
+インストーラーは `~/.bashrc` で `PATH` に `~/.local/bin` を追加するので、新しい SSH セッションでは `unsloth` コマンドが使えます。
+
+### インストールでよくある問題
+
+**`18/18 torchcodec` でインストールが止まっているように見える：**
+
+インストーラーはまだ CUDA ライブラリをダウンロードしています。このステップでは進捗バーが表示されません。
+
+**解決方法：** そのまま待ち、`du -sh ~/.unsloth` のサイズが増え続けているか確認してください。
+
+**インストール後に `unsloth: command not found` と表示される：**
+
+今使っているシェルは、インストーラーが `~/.bashrc` を変更する前に起動したものです。
+
+**解決方法：** `source ~/.bashrc` を実行するか、SSH で接続し直してください。
+
+## パート 4：Unsloth Studio を起動してサインインする
+
+### 1. Studio を起動する
+
+パート 2 のトンネル付きの SSH セッションで、次を実行します。
+
+```bash
+unsloth studio -p 8000
+```
+
+`-p 8000` は `ssh -L` コマンドのポートと同じにする必要があります。実測では、Studio は約 8 秒で起動し、`Unsloth Studio is running` とアドレス `http://127.0.0.1:8000` が表示されました。
+
+初回の起動時には、ログに `DEFAULT ADMIN ACCOUNT CREATED` とユーザー名 `unsloth` も表示されます。最初のパスワードは `~/.unsloth/studio/auth/.bootstrap_password` に保存されます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/05.png)
+
+**注意：** インストーラーは、リモートアクセス用に `-H 0.0.0.0` と `--cloudflare` も紹介しています。これらを使うと、仮想マシンの外から Studio に接続できるようになります。このチュートリアルでは Studio を公開せず、SSH トンネル経由で接続します。
+
+### 2. Studio を開いてパスワードを設定する
+
+自分のコンピューターのブラウザで `http://localhost:8000` を開きます。
+
+初回は、8 文字以上の新しいパスワードの作成を求められます。実測では、このページが直接表示され、ステップ 1 の最初のパスワードは求められませんでした。
+
+パスワードを設定すると、Studio が検出したハードウェアが表示されます。実測では、VRAM 44 GB の NVIDIA L40S と 79 GB のシステムメモリが表示されました。そのまま Chat ページに進みます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/06.png)
+
+### 3. 切断後も Studio を動かし続ける
+
+ステップ 1 の方法で起動した Studio は SSH セッションのフォアグラウンドで動くため、学習中にコンピューターがスリープするなどしてセッションが閉じると、止まってしまうことがあります。代わりにバックグラウンドで動かします。
+
+1. Studio が動いているセッションで `Ctrl + C` を押して停止します
+2. ログを `~/studio.log` に書き出すようにして、バックグラウンドで起動し直します
+
+```bash
+nohup unsloth studio -p 8000 > ~/studio.log 2>&1 &
+```
+
+シェルにジョブ番号とプロセス ID が表示されます（例：`[1] 54152`）。
+
+3. 約 15 秒待ってから、起動したか確認します
+
+```bash
+tail -n 5 ~/studio.log
+```
+
+ログの最後が `To stop Unsloth Studio: press Ctrl+C` になっていれば、Studio は動いています。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/07.png)
+
+実測では、このあと SSH セッションをすべて閉じました。パート 2 の `ssh -L` コマンドで接続し直すと、Studio はまだ動いていました。
+
+```bash
+pgrep -af unsloth
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/08.png)
+
+ブラウザで Studio を開き直すとサインインは求められず、以前の学習も `History` に残っていました。
+
+あとで Studio を停止するには、`pgrep -af unsloth` でプロセス ID を調べてから `kill <PID>` を実行します。
+
+### サインインでよくある問題
+
+**Studio が別の言語で表示される：**
+
+Studio はブラウザの言語設定に従います。
+
+**解決方法：** 左下の設定アイコンをクリックし、`General` を開いて `Display language` を変更してください。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/09.png)
+
+## パート 5：モデル、学習方法、データセットを選ぶ
+
+左のサイドバーで `Train` をクリックします。`Configure` タブには 3 つのセクションがあり、右側の `Run preview` パネルに選んだ内容がまとめて表示されます。
+
+### 1. モデルと学習方法
+
+1. `Model` で `Qwen3.5-9B` を検索し、`unsloth/Qwen3.5-9B` を選びます
+2. `Method` で `LoRA` を選びます。Run preview に `LoRA · 16-bit` と表示されるはずです
+3. `HF token` は `Not set` のまま、`Train as` は `Language model` のままにします
+
+![](../../img/tutorials-images/28.Unsloth-Studio/10.png)
+
+Studio には 4 つの学習方法があります。
+
+| 学習方法 | 学習する対象 | 9B モデルの最小 VRAM（Unsloth の公表値） |
+| --- | --- | --- |
+| QLoRA（デフォルト） | 4-bit に圧縮したモデルの上の小さなアダプター | 6.5 GB |
+| LoRA | 16-bit のままのモデルの上の小さなアダプター | 24 GB |
+| Full fine-tune | モデルのすべての重み | 記載なし |
+| Continued pretraining | モデル（チャット形式ではない生のテキストで学習） | 記載なし |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/11.png)
+
+L40S には LoRA を使える余裕があり、LoRA ならモデルを 4-bit に圧縮せず 16-bit のまま使えます。実測では、LoRA の学習で約 22〜24 GiB を使いました。
+
+### 2. データセット
+
+1. `Dataset` で Hugging Face から `gretelai/synthetic_text_to_sql` を検索して選びます
+2. `Subset` は `default`、`Train Split` は `train`、`Evaluation Split` は `None` のままにします
+
+![](../../img/tutorials-images/28.Unsloth-Studio/12.png)
+
+### 3. パラメータ
+
+`Parameters` は `Simple` モードのまま、`Project Name` を `text-to-sql-lora` にします。そのほかは、Studio が Qwen3.5-9B 用に入れたデフォルト値のままにします。
+
+| パラメータ | 値 |
+| --- | --- |
+| Max Steps | 30 |
+| Batch | 2 × 4 = 1 ステップあたり 8 サンプル |
+| Context | 2048 トークン |
+| Learning Rate | 0.001 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/13.png)
+
+30 ステップ × 8 サンプルでは、100,000 行のうち 240 行しか学習しません。それでも、このチュートリアルの目的である「モデルの出力形式が変わること」を確認するには十分です。Studio の表示によると、データセット全体を 1 周するには 12,500 ステップかかります。
+
+### 設定でよくある問題
+
+**Method が QLoRA に戻る：**
+
+実測では、学習が終わったあと、Train ページの `Method` がデフォルトの QLoRA に戻りました。データセットの設定はそのまま残っていました。
+
+**解決方法：** `Start Training` をクリックする前に、Run preview に `LoRA · 16-bit` と表示されているか確認してください。
+
+## パート 6：列マッピングを修正する
+
+Studio は、データセットのどの列が質問で、どの列が回答かを推測します。このデータセットではその推測が間違っていて、SQL ではなく SQL の説明文を書くようにモデルを学習させてしまいます。学習を始める前に、マッピングを確認して修正してください。
+
+### 1. Studio の推測を確認する
+
+Dataset セクションで `View dataset` をクリックします。`Dataset Preview` では、各列の上に役割のドロップダウンがあり、Studio の推測を示すボックスも表示されます。
+
+| 列 | 内容 | Studio の推測 |
+| --- | --- | --- |
+| `domain_description` | 業種・分野についての 1 文 | System |
+| `sql_prompt` | 英語の質問 | User |
+| `sql_explanation` | SQL の説明 | Assistant |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/14.png)
+
+Assistant の役割に入る内容が、モデルが書けるように学習する内容です。つまり、この推測のままでは、モデルは SQL を書くのではなく、SQL を説明するように学習してしまいます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/15.png)
+
+### 2. 役割を設定し直す
+
+モデルがテーブルと質問を見て SQL で答えられるように、ドロップダウンを次のように変更します。
+
+| 列 | 役割 |
+| --- | --- |
+| `sql_context`（`CREATE TABLE` 文と `INSERT` 文） | System |
+| `sql_prompt` | User |
+| `sql` | Assistant |
+| `domain_description` | None |
+| `sql_explanation` | None |
+
+ほかの列はすべて `None` のままにします。推測ボックスの表示が `sql_prompt → User`、`sql_context → System`、`sql → Assistant` に変わります。マッピングは自動で保存されるので、プレビューを閉じてかまいません。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/16.png)
+
+### 3. トークンを確認する
+
+`Preview tokens` をクリックします。最初のサンプルが Qwen3.5-9B にどのように入力されるかが表示され、学習対象のトークンがハイライトされます。
+
+- system ターンに `CREATE TABLE` 文が入り、user ターンに質問が入っています
+- assistant ターンには SQL クエリだけが入っています。実測の最初のサンプルでは、193 トークンのうち 46 トークン（24%）が学習対象でした
+- assistant ターンは空の `<think></think>` ブロックで始まります。これは思考モードがオフのときの Qwen3.5 のチャットテンプレートなので、問題ありません
+
+![](../../img/tutorials-images/28.Unsloth-Studio/17.png)
+
+ハイライトされた部分が SQL ではなく英語の説明文になっている場合は、マッピングがまだ間違っています。
+
+## パート 7：学習を実行して監視する
+
+### 1. 学習を開始する
+
+`Start Training` をクリックします。Studio は `Current Run` タブを開き、起動ウィンドウに 2 つのダウンロードを表示します。
+
+- `Dataset`：34 MB で、数秒で終わります
+- `Model weights`：約 19 GB です。実測では約 87 MB/s で、約 4 分かかりました
+
+ダウンロードが終わると、Studio はモデルを読み込み、LoRA アダプターを追加して、最初のステップの前にデータセットの 100,000 行すべてを準備します。上部のステータス行に、`Map 21% (21,000/100,000)` のように各段階が表示されます。実測では、Start Training をクリックしてから学習が終わるまで約 15 分でした。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/18.png)
+
+起動ウィンドウは最小化（–）ボタンで小さくでき、後ろの学習画面を確認できます。
+
+### 2. 学習を監視する
+
+Current Run タブには、ステップ数、loss、learning rate、`GPU Monitor`、そして training loss、gradient norm、learning rate のグラフが表示されます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/19.png)
+
+Studio が表示した実測の結果：
+
+| 指標 | 値 |
+| --- | --- |
+| 学習時間 | 30 ステップで 6 分 49 秒 |
+| Loss | ステップ 1 の 0.87 からステップ 30 の 0.20 へ |
+| GPU メモリ | モデル読み込み後に 18.5 GiB、学習中は 21〜24 GiB |
+| 設定パネルに表示された設定 | LoRA rank 16、alpha 16、dropout 0、AdamW 8-bit オプティマイザー、ウォームアップ 5 ステップ |
+
+loss は最初の 5 ステップで急に下がり、そのあとは 0.2〜0.3 前後で横ばいになりました。learning rate は 5 ステップのウォームアップ中に上がり、そのあと 0 に向かって下がりました。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/20.png)
+
+学習が終わると、ステータス行に `Training completed!` と、`~/.unsloth/studio/outputs/` 内の保存先フォルダが表示されます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/21.png)
+
+### 学習でよくある問題
+
+**ステップ 1 が始まるまで数分かかる：**
+
+Studio は初回の学習でモデルをダウンロードし、短い学習でもデータセットの全行を準備します。
+
+**解決方法：** ステータス行に `Training in progress` と表示されるまで待ってください。モデルのダウンロードは 1 回だけです。
+
+**GPU Monitor の使用率が 0% になっている：**
+
+GPU Monitor はその瞬間の値を表示しています。実測では学習中に 0%〜47% の間で変動し、GPU メモリは 21 GiB 以上を保ち、消費電力は約 120 W まで上がりました。
+
+**解決方法：** ステップ数が進んでいるか確認してください。GPU を直接確認するには、別の SSH セッションで `nvidia-smi` を実行します。
+
+## パート 8：元のモデルとファインチューニング後のモデルを比較する
+
+Studio の Compare モードでは、同じメッセージを元のモデルとファインチューニング後のモデルに送り、回答を並べて比較できます。
+
+### 1. Compare モードを開く
+
+学習が終わった画面で `Compare in Chat` をクリックします。Chat が開き、左に `BASE MODEL`、右に `FINE-TUNED` が表示されます。どちらも思考モードはオフです。実測では、2 つのモデルの読み込みに約 1 分かかりました。
+
+### 2. テーブルのスキーマを追加してツールをオフにする
+
+モデルは system ターンにテーブルのスキーマがある形で学習しているので、同じ形でスキーマを渡します。
+
+1. 右上のパネルアイコンをクリックして `Run settings` を開きます
+2. `System Prompt` にスキーマを貼り付けます。ここでは、データセットに含まれていない架空のテーブルを 2 つ使いました
+
+```sql
+CREATE TABLE customers (customer_id INT, name VARCHAR(50), country VARCHAR(30)); CREATE TABLE orders (order_id INT, customer_id INT, order_date DATE, total DECIMAL(10,2));
+```
+
+3. メッセージバーで `Search` と `Tools` をオフにして、両方のモデルが自分だけで答えるようにします
+
+### 3. 質問を送る
+
+両方のモデルに次のメッセージを送ります。
+
+```text
+What is the total order amount for each country in 2024, sorted from highest to lowest?
+```
+
+ファインチューニング後のモデルは、1 行の SQL で答えました。
+
+```sql
+SELECT c.country, SUM(o.total) as total_amount FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE YEAR(o.order_date) = 2024 GROUP BY c.country ORDER BY total_amount DESC;
+```
+
+|  | 元のモデル | ファインチューニング後のモデル |
+| --- | --- | --- |
+| 回答 | 前置きの 1 文、コードブロック内の SQL、箇条書きの説明 | SQL クエリだけ |
+| SQL は正しいか | はい | はい |
+| Compare モードでの速度 | 16.5 tokens/s | 6.3 tokens/s |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/22.png)
+
+どちらのクエリも正しいです。30 ステップの学習で変わったのは回答の形式で、ファインチューニング後のモデルは SQL だけを返すので、そのままデータベースやほかのプログラムに渡しやすくなります。質問 1 つだけでは抜き取り確認であり、精度のテストではありません。精度を測るには、より長く学習し、`Evaluation Split` を設定してください。これはテストしていません。
+
+Compare モードでは、ファインチューニング後のモデルのほうが遅くなりました。ここでは Studio が、元のモデルにマージしていない LoRA アダプターを載せた形で動かしており、2 つのモデルを同時に読み込んでいます。パート 9 で書き出した GGUF ファイルは、はるかに速く動きました。
+
+### 比較でよくある問題
+
+**元のモデルが答えずに Web を検索する：**
+
+実測では、`Search` と `Tools` がオンになっていました。元のモデルは SQL のチュートリアルを検索し、Web ページを開く許可を求めてきました。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/23.png)
+
+**解決方法：** `Deny` をクリックし、メッセージバーで `Search` と `Tools` をオフにしてから、回答の下にある再生成アイコンをクリックしてください。
+
+## パート 9：モデルを書き出す
+
+学習が終わった画面で `Export Model` をクリックします。Export ページでは学習とチェックポイントがすでに選ばれていて、書き出し方法が 3 つあります。
+
+| 書き出し方法 | 得られるもの | 使う場面 |
+| --- | --- | --- |
+| Merged Model | アダプターをマージした 16-bit のフルモデル | Hugging Face 形式のモデルを読み込めるツールでモデルを提供する |
+| LoRA Only | アダプターのファイルだけ | 元のモデルを手元に置き、その上にアダプターを読み込む |
+| GGUF / Llama.cpp | 量子化した 1 ファイルのモデル | llama.cpp などのローカル実行ツールで動かす |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/24.png)
+
+このパートでは LoRA アダプターと GGUF ファイルを書き出し、GGUF ファイルを Chat でテストします。
+
+### 1. LoRA アダプターを書き出す
+
+1. `LoRA Only` を選び、`Adapter (safetensors)` のままにします。Studio の見積もりは約 204 MB です
+2. `Export Model` をクリックし、`Save Locally` を選んで、提案されたフォルダのままにします
+3. `Start Export` をクリックします
+
+実測では、書き出しに 35 秒かかりました。アダプターは `~/.unsloth/studio/exports/` 内の `-adapter` で終わるフォルダに保存され、ディスク上のサイズは 214 MB です。使うときは `unsloth/Qwen3.5-9B` の上に読み込みます。
+
+![](../../img/tutorials-images/28.Unsloth-Studio/25.png)
+
+### 2. GGUF ファイルを書き出す
+
+1. `GGUF / Llama.cpp` を選び、`Export target` は `Full model` のままにします。Studio はアダプターをモデルにマージしてから量子化します
+2. `Quantization Levels` で `Q4_K_M`（約 5.8 GB）を選びます。Studio ではこれが推奨と表示されています。選択肢は IQ2_XXS（約 2.5 GB）から F16（約 19 GB）まであります
+3. `Importance matrix (imatrix)` はオフのままにします
+4. `Export Model` をクリックし、`Save Locally` を選んでから `Start Export` をクリックします
+
+![](../../img/tutorials-images/28.Unsloth-Studio/26.png)
+
+書き出しのログには 3 つの段階が表示されます。アダプターをマージして 16-bit のモデルにし、それを bf16 の GGUF ファイルに変換し、さらに Q4_K_M に量子化します。ログの見積もりは 16 分以上でしたが、実測では書き出し全体で 5 分 21 秒、そのうちマージが 1 分 24 秒でした。
+
+できあがるのは `~/.unsloth/studio/exports/` 内の `-GGUF` で終わるフォルダで、合計 6.3 GB、次の 2 つのファイルが入っています。
+
+- `Qwen3.5-9B.Q4_K_M.gguf`：モデル本体
+- `Qwen3.5-9B.BF16-mmproj.gguf`：llama.cpp が画像入力に使うプロジェクターファイル。テキストだけで使う場合は不要です
+
+![](../../img/tutorials-images/28.Unsloth-Studio/27.png)
+
+ログによると、Studio は同じフォルダに Ollama 用の `Modelfile` も置いています。Ollama での動作はテストしていません。
+
+### 3. GGUF ファイルを Chat でテストする
+
+1. `New chat` をクリックし、メッセージバーのモデル名をクリックします
+2. `Exported` の下で、`Q4_K_M` と表示されている書き出しを選びます。読み込みが終わると、メッセージバーに `GGUF · Q4_K_M` と表示されます
+3. `System Prompt` のスキーマはそのまま残し、`Search` と `Tools` はオフのままにします
+
+![](../../img/tutorials-images/28.Unsloth-Studio/28.png)
+
+新しい質問を送りました。
+
+```text
+Which customers placed more than 3 orders in 2024? Show their names and order counts.
+```
+
+GGUF のモデルは、毎秒 207.8 トークンで SQL だけを返しました。
+
+```sql
+SELECT c.name, COUNT(o.order_id) AS order_count FROM customers c INNER JOIN orders o ON c.customer_id = o.customer_id AND YEAR(o.order_date) = 2024 GROUP BY c.name HAVING order_count > 3;
+```
+
+![](../../img/tutorials-images/28.Unsloth-Studio/29.png)
+
+このクエリは動きますが、1 つ欠点があります。`name` でグループ化しているため、同じ名前の顧客が 2 人いると 1 人としてまとめて数えられてしまいます。`customer_id` と `name` でグループ化すれば、この問題は避けられます。
+
+### 書き出しでよくある問題
+
+**GGUF のログに `Cache check failed: tokenizer.model not found in local cache` と表示される：**
+
+書き出し処理がキャッシュの中でトークナイザーのファイルを探し、見つけられなかったというメッセージです。実測では、このメッセージのあとも処理は続き、正常に完了しました。
+
+**解決方法：** 対応は不要です。`Export finished successfully` と表示されるまで待ってください。
+
+**GGUF の書き出しが 15% で止まっているように見える：**
+
+マージと変換の段階が動いている間、進捗バーは 15% のままです。
+
+**解決方法：** 下にスクロールして `Export output` のログを確認してください。
+
+## パート 10：ディスク使用量を確認してインスタンスを解放する
+
+### 1. ディスク使用量を確認する
+
+Studio、モデル、書き出したファイルがどれだけ容量を使っているか確認するには、次を実行します。
+
+```bash
+df -h ~
+du -sh ~/.unsloth ~/.cache/huggingface
+du -sh ~/.unsloth/studio/exports/*
+```
+
+このチュートリアルをすべて終えた時点で、仮想マシンは 197 GB のディスクのうち 44 GB を使っていました。
+
+| フォルダ | サイズ | 内容 |
+| --- | --- | --- |
+| `~/.cache/huggingface` | 19 GB | Qwen3.5-9B のモデルとデータセット |
+| `~/.unsloth` | 17 GB | Studio（約 10.5 GB）、学習結果、書き出したファイル |
+| GGUF の書き出しフォルダ | 6.3 GB | `~/.unsloth` の一部 |
+| LoRA の書き出しフォルダ | 214 MB | `~/.unsloth` の一部 |
+
+![](../../img/tutorials-images/28.Unsloth-Studio/30.png)
+
+この値は書き出しが終わったあとに測ったものです。GGUF の書き出し中は、マージした 16-bit のモデルと bf16 の GGUF ファイルも一時的に書き込まれ、そのあと Studio が削除するので、空き容量には余裕を持たせてください。L40S 仮想マシンの 200 GB のディスクで十分足りました。
+
+### 2. インスタンスを解放する
+
+作業が終わったら、`My Instances` でインスタンスを解放します。インスタンスは起動している間ずっと課金されます。
+
+**注意：** インスタンスを解放すると、Studio、ダウンロードしたモデル、学習結果、書き出したファイルもすべて削除されます。残しておきたいファイルは、`scp` などで先に自分のコンピューターにコピーしてください。
+
+## お問い合わせ
+
+Glows.ai の利用中に質問やご意見がある場合は、email、Discord、Line からお問い合わせください。
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

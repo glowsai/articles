@@ -1,0 +1,514 @@
+---
+id: qwen4_35b_a3b_vllm_l40s
+title: "How to Run Qwen4-35B-A3B-FP8 with vLLM on a Single L40S (Tested on Glows.ai)"
+date: "2026-12-17 18:00"
+description: "Run the 35B-parameter MoE model Qwen4-35B-A3B-FP8 with vLLM on a Glows.ai L40S virtual machine, measure its speed with vllm bench serve, and check its answer quality with thinking mode on and off. In our tests, one user got about 89 tokens per second and 16 users got about 499 tokens per second in total."
+tags:
+  - Tutorial
+meta_title: 'Run Qwen4-35B-A3B-FP8 with vLLM on an L40S | Glows.ai'
+meta_description: 'Learn how to run Qwen4-35B-A3B-FP8 with vLLM on a Glows.ai L40S, measure its speed for 1 to 16 concurrent users, and compare answer quality with thinking on and off.'
+---
+
+This tutorial shows how to run Qwen4-35B-A3B-FP8, a 35B-parameter MoE model, with vLLM on a [Glows.ai](https://glows.ai) L40S virtual machine, and how to measure its speed and check the quality of its answers.
+
+In our tests, one user got about 89 tokens per second, and 16 users at the same time got about 499 tokens per second in total. In English, the model answered the math, logic and fact-check questions correctly; in Traditional Chinese, it sometimes mixed in Simplified Chinese characters. The whole process takes about an hour, most of which is spent downloading the 60 GB model.
+
+This tutorial covers:
+
+- Creating an L40S virtual machine on Glows.ai
+- Connecting over SSH and setting a Hugging Face token
+- Downloading the model
+- Starting the vLLM server
+- Sending a test request
+- Measuring speed
+- Evaluating answer quality
+- Releasing the instance
+
+## Introduction to Qwen4-35B-A3B
+
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** is an open model from the Qwen team, released under the Apache-2.0 license. It is a mixture-of-experts (MoE) model: it has 35B parameters in total, but only about 3B are active for each token, so it generates text quickly for its size. Its native context length is 1,048,576 tokens.
+
+This tutorial uses the FP8 version and serves it with [vLLM](https://github.com/vllm-project/vllm), an open-source inference engine that provides an OpenAI-compatible API.
+
+The model's requirements from the [vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B), compared with the Glows.ai virtual machine used in this tutorial:
+
+| | Qwen4-35B-A3B-FP8 needs | Glows.ai VM in this tutorial |
+|---|---|---|
+| GPU memory | About 39.7 GB for the FP8 weights | NVIDIA L40S, 48 GB |
+| System memory | About 20.5 GB for the N-gram table, which vLLM keeps in system memory | 80 GB |
+| Disk | About 60 GB for the download | 200 GB |
+| vLLM | 0.36.0 or later (nightly), or the `vllm/vllm-openai:qwen4` Docker image | `vllm/vllm-openai:qwen4` (build 0.1.dev26393) |
+| NVIDIA driver | — | 580.126.09 (preinstalled) |
+
+The vLLM recipe lists Hopper and Blackwell GPUs, such as the H100 and B200. The L40S uses the Ada architecture and is not on that list, but it ran the model in our tests with the settings in Part 4.
+
+## Prerequisites
+
+- About 1 hour (mostly spent downloading the model)
+- The L40S virtual machine costs 0.830 Credit/h, so this tutorial costs about 1 Credit
+- A Hugging Face account, to create an access token
+
+## Part 1: Create a Virtual Machine on Glows.ai
+
+### 1. Create an Instance
+
+Click `Create New` to start creating an instance:
+
+1. For GPU Model, select **NVIDIA L40S PCIe** (48 GB VRAM, 12 vCPUs, 80 GB memory, 200 GB storage). This tutorial uses the TW-04 region
+2. On the `Official` tab, set `Type` to `Virtual Machine` and select the **Ubuntu 24.04 Docker NV580** image (img-5yp65oq8). This image comes with NVIDIA driver 580, Docker and the NVIDIA Container Toolkit preinstalled
+3. Click `Complete Checkout`. The price is 0.830 Credit/h
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/01.png)
+
+**Why a virtual machine?** The official Qwen4 image for vLLM runs in Docker. A container instance is itself a container, so it usually can't run Docker inside it.
+
+### 2. Find the Connection Details
+
+Once the instance is running, open it in `My Instances`. The `Access` tab shows the SSH command and password. The login user for this image is `glows`.
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/02.png)
+
+## Part 2: Connect and Set a Hugging Face Token
+
+### 1. Connect over SSH
+
+Use the SSH command from `My Instances` to connect (replace `<PORT>` and `<HOST>` with your instance's values):
+
+```bash
+ssh -p <PORT> glows@<HOST>
+```
+
+The password is the one shown in `My Instances`. It is also your `sudo` password on this virtual machine.
+
+### 2. Set a Hugging Face Token
+
+The model is public, so a token is not required. Without one, however, Hugging Face may slow down or block large downloads. In our tests, vLLM's own download without a token ran at about 22 MB/s and showed a warning about this; the download in Part 3, with a token, ran at about 44 MB/s.
+
+1. Go to [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) and create a token with **Read** access
+2. In the SSH session, run the following (replace `<YOUR_TOKEN>` with your token):
+
+```bash
+export HF_TOKEN=<YOUR_TOKEN>
+echo ${#HF_TOKEN}
+```
+
+The second line prints the length of the token. If it prints `0`, the token is not set.
+
+**Note:** `export` only lasts for the current SSH session. If you reconnect, run it again.
+
+## Part 3: Download the Model
+
+Download the model before you start vLLM. If vLLM downloads the model itself during startup and the download takes longer than 10 minutes, vLLM stops (see the common issues in Part 4).
+
+### 1. Start the Download
+
+Run the download in a background container, so it keeps going even if your SSH connection drops:
+
+```bash
+sudo docker run -d --name hf-download \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e HF_TOKEN=$HF_TOKEN \
+  --entrypoint hf \
+  vllm/vllm-openai:qwen4 download Qwen/Qwen4-35B-A3B-FP8
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/03.png)
+
+When the command prints a long container ID, the download has started.
+
+- `sudo` asks for a password. Enter the SSH password
+- The first time, Docker also downloads the `vllm/vllm-openai:qwen4` image, which takes a few minutes
+- `--entrypoint hf` runs the Hugging Face download tool that comes with the vLLM image, so you don't need to install it
+- The model is saved in `~/.cache/huggingface`, where vLLM will look for it in Part 4
+
+### 2. Check the Progress
+
+Every few minutes, check the size of the download folder and whether the download container has finished:
+
+```bash
+sudo du -sh ~/.cache/huggingface
+sudo docker ps -a
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/04.png)
+
+The download is complete when the folder reaches about 61 GB and the `STATUS` of `hf-download` shows **Exited (0)**. At about 44 MB/s, the full download takes about 25 minutes.
+
+Then remove the finished download container:
+
+```bash
+sudo docker rm hf-download
+```
+
+### Common Issues When Downloading the Model
+
+**`Sorry, try again` after a sudo command:**
+
+The password was wrong. The `sudo` password is the SSH password shown in `My Instances`.
+
+**Fix:** Run the command again and enter the SSH password.
+
+**`sudo docker logs hf-download` shows no progress:**
+
+The download tool doesn't show a progress bar when it runs in the background, so the log only shows a few hints.
+
+**Fix:** Check the size of the download folder with `sudo du -sh ~/.cache/huggingface` instead.
+
+## Part 4: Start vLLM
+
+### 1. Start the Server
+
+Start vLLM with the official `vllm/vllm-openai:qwen4` image:
+
+```bash
+sudo docker run -d --name qwen4 --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e VLLM_USE_RUST_FRONTEND=1 \
+  -e HF_TOKEN=$HF_TOKEN \
+  vllm/vllm-openai:qwen4 Qwen/Qwen4-35B-A3B-FP8 \
+  --trust-remote-code --enable-prefix-caching \
+  --max-model-len 8192 --gpu-memory-utilization 0.95 --max-num-seqs 16 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --disable-flashinfer-autotune --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
+```
+
+Key parameters:
+
+| Parameter | Description |
+|---|---|
+| `-v ~/.cache/huggingface:/root/.cache/huggingface` | Uses the model downloaded in Part 3 |
+| `-p 8000:8000` | Serves the API on port 8000 |
+| `--max-model-len 8192` | The longest request, prompt plus answer, in tokens |
+| `--gpu-memory-utilization 0.95` | Lets vLLM use 95% of the GPU memory |
+| `--max-num-seqs 16` | Handles up to 16 requests at the same time |
+| `--limit-mm-per-prompt '{"image":0,"video":0}'` | Text only, which saves GPU memory |
+| `--kv-cache-dtype nvfp4` | Stores the KV cache in a compact format, so more requests fit |
+| `--reasoning-parser qwen4` | Returns the model's thinking separately from its answer |
+
+These settings are for the speed test in Part 6. Part 7 restarts the server with settings for longer answers.
+
+### 2. Wait for the Server to Start
+
+Follow the log:
+
+```bash
+sudo docker logs -f qwen4
+```
+
+With the model already downloaded, startup took about 7.5 minutes in our tests: about 4 minutes to load the model and about 3 minutes to prepare the KV cache and warm up. When you see `OpenAI server is ready to accept requests`, the server is ready:
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/05.png)
+
+`GPU KV cache size: 141,154 tokens` and `Maximum concurrency for 8,192 tokens per request: 17.23x` mean that about 17 requests of the full 8,192 tokens fit at the same time.
+
+Press `Ctrl + C` to leave the log. The server keeps running.
+
+**Note:** The log also shows `Using default MoE config. Performance might be sub-optimal!`. vLLM has no tuned MoE settings for the L40S yet. The server works normally, and all speeds in Part 6 were measured with this warning.
+
+### 3. Check the GPU
+
+Run:
+
+```bash
+nvidia-smi
+sudo docker ps
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/06.png)
+
+- `nvidia-smi`: about 43 GB of the L40S memory is in use, all by `VLLM::EngineCore`. vLLM reserves most of the GPU memory at startup for the model and the KV cache, so this is normal even when no requests are running
+- `docker ps`: the `qwen4` container is `Up` and listens on port 8000
+
+### Common Issues When Starting vLLM
+
+**vLLM stops after exactly 10 minutes:**
+
+The log shows `engine input registration timed out after 600s`. vLLM was still downloading the model when its 10-minute startup limit ran out.
+
+**Fix:** Remove the container with `sudo docker rm -f qwen4`, download the model first (Part 3), then start vLLM again.
+
+**The log shows `You are sending unauthenticated requests to the HF Hub`:**
+
+`HF_TOKEN` is not set, so Hugging Face may slow down the download.
+
+**Fix:** Remove the container with `sudo docker rm -f qwen4`, set the token (Part 2), then start vLLM again.
+
+## Part 5: Send a Test Request
+
+Send one chat request to the OpenAI-compatible API. Setting `enable_thinking` to `false` turns off thinking mode, so the model answers right away:
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen/Qwen4-35B-A3B-FP8",
+       "messages":[{"role":"user","content":"用一句話介紹台北"}],
+       "max_tokens":512,
+       "chat_template_kwargs":{"enable_thinking":false}}' \
+  | python3 -m json.tool
+```
+
+The prompt asks, in Chinese, for a one-sentence introduction to Taipei.
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/07.png)
+
+`python3 -m json.tool` shows Chinese characters as `\u` codes. Decoded, the answer is:
+
+```text
+台北是台灣的樞紐城市，以多元的中式與台式小吃、便捷的都會交通及緊鄰的自然景觀（如陽明山）聞名，是一座將傳統文化與現代節奏緊密交織的城市。
+```
+
+In English: Taipei is Taiwan's hub city, known for its Chinese and Taiwanese food, convenient public transport and nearby nature such as Yangmingshan, a city where tradition and modern life are closely woven together.
+
+Fields worth noting in the response:
+
+| Field | Value | Meaning |
+|---|---|---|
+| `finish_reason` | `stop` | The model finished its answer on its own |
+| `reasoning` | `null` | No thinking content, because thinking mode is off |
+| `completion_tokens` | 47 | The length of the answer |
+| `reasoning_tokens` | 0 | No tokens were spent on thinking |
+
+### Common Issue When Sending a Request
+
+**Chinese text shows as `\u` codes:**
+
+`python3 -m json.tool` escapes non-ASCII characters by default.
+
+**Fix:** Add `--no-ensure-ascii` to the end of the command: `| python3 -m json.tool --no-ensure-ascii`.
+
+## Part 6: Measure Speed
+
+On one L40S, total output rose from 89 tokens/s with 1 user to 499 tokens/s with 16 users at the same time, and each of the 16 users still got about 34 tokens/s.
+
+### 1. Test One User
+
+Run vLLM's built-in benchmark inside the container:
+
+```bash
+sudo docker exec qwen4 vllm bench serve \
+  --model Qwen/Qwen4-35B-A3B-FP8 \
+  --dataset-name random --random-input-len 1024 --random-output-len 256 \
+  --ignore-eos --num-prompts 20 --max-concurrency 1
+```
+
+| Parameter | Description |
+|---|---|
+| `--dataset-name random` | Uses random text as prompts |
+| `--random-input-len 1024` | About 1,024 input tokens per request |
+| `--random-output-len 256` and `--ignore-eos` | Every answer is exactly 256 tokens long, so runs are comparable |
+| `--num-prompts 20` | Sends 20 requests in total |
+| `--max-concurrency 1` | One request at a time, like a single user |
+
+The test takes about 1 minute. At the end it prints a result block:
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/08.png)
+
+- **Output token throughput**: total output speed, 88.73 tokens/s
+- **Median TTFT** (time to first token): 170 ms before the answer starts
+- **Mean TPOT** (time per output token): 10.18 ms, which is about 98 tokens/s for this user
+
+### 2. Test More Users
+
+Run the same test with 4, 8 and 16 users at the same time. `sed` prints only the result block of each run:
+
+```bash
+for c in 4 8 16; do
+  echo "===== $c users ====="
+  sudo docker exec qwen4 vllm bench serve \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
+    --dataset-name random --random-input-len 1024 --random-output-len 256 \
+    --ignore-eos --num-prompts $((c*5)) --max-concurrency $c \
+    2>&1 | sed -n '/Serving Benchmark Result/,$p'
+done
+```
+
+Each run takes 20 to 45 seconds. The result with 16 users:
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/09.png)
+
+### 3. Results
+
+| Users at the same time | Total output (tokens/s) | Per user (tokens/s) | Time to first token, median | Time to first token, P99 |
+|---|---|---|---|---|
+| 1 | **88.7** | about 98 | 0.17 s | 1.95 s |
+| 4 | **246.9** | about 68 | 0.38 s | 0.58 s |
+| 8 | **353.1** | about 48 | 0.48 s | 0.91 s |
+| 16 | **498.9** | about 34 | 0.51 s | 1.71 s |
+
+Per user = 1,000 ÷ mean TPOT in milliseconds. All requests succeeded in every run.
+
+As more users run requests concurrently, output speed per user decreases slightly, while total throughput continues to increase.
+
+**Cost:** At 0.830 Credit/h, 16 users produce about 1.8 million output tokens per hour, which is about 0.46 Credit per million output tokens. With one user, it is about 2.6 Credit per million output tokens. Input tokens are not counted.
+
+**Test conditions:** Multi-token prediction (speculative decoding) was off, and vLLM used its default MoE settings (see the note in Part 4). We did not test whether tuning these improves the speed.
+
+### Common Issue When Measuring Speed
+
+**The loop shows only `===== 4 users =====` for a while:**
+
+`sed` prints each result only after its run finishes.
+
+**Fix:** Wait. Each run takes 20 to 45 seconds.
+
+## Part 7: Evaluate Answer Quality
+
+In English, both modes answered the math, logic and fact-check questions correctly, and thinking mode followed exact instructions better. In Traditional Chinese, both modes sometimes mixed in Simplified Chinese characters.
+
+### 1. Restart vLLM for Longer Answers
+
+With thinking on, the model may think for thousands of tokens before it answers. Remove the server from Part 4 and start it again with a longer request limit:
+
+```bash
+sudo docker rm -f qwen4
+
+sudo docker run -d --name qwen4 --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e VLLM_USE_RUST_FRONTEND=1 \
+  -e HF_TOKEN=$HF_TOKEN \
+  vllm/vllm-openai:qwen4 Qwen/Qwen4-35B-A3B-FP8 \
+  --trust-remote-code --enable-prefix-caching \
+  --max-model-len 32768 --gpu-memory-utilization 0.95 --max-num-seqs 4 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --disable-flashinfer-autotune --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/10.png)
+
+What changed from Part 4:
+
+| Parameter | Part 4 | Part 7 | Why |
+|---|---|---|---|
+| `--max-model-len` | 8192 | 32768 | Room for long thinking |
+| `--max-num-seqs` | 16 | 4 | Fewer requests at the same time, so each can be longer |
+| `--kv-cache-dtype` | nvfp4 | fp8 | The startup log warns that nvfp4 may lower accuracy |
+
+Startup takes about 8 minutes again. To check whether the server is ready without following the whole log, run:
+
+```bash
+sudo docker logs qwen4 2>&1 | grep -E "ready to accept|GPU KV cache size|rror" | tail -5
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/11.png)
+
+When the output includes `OpenAI server is ready to accept requests`, continue. `rror` also catches lines with `Error` or `error`, so problems show up in the same command. With these settings, the KV cache holds 296,041 tokens, enough for about 9 requests of 32,768 tokens at the same time.
+
+### 2. Run the Test Script
+
+The script asks 10 questions, each once with thinking off and once with thinking on, using the sampling settings recommended in the model card. It covers coding, math and logic, summarizing, exact output format, made-up facts and Traditional Chinese.
+
+Save the following script as `eval_qwen4.py`, for example with `nano eval_qwen4.py`:
+
+```python
+import json, time, urllib.request
+
+URL = "http://localhost:8000/v1/chat/completions"
+MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+PASSAGE = ("Night markets are a common part of everyday culture in Taiwan. Early night markets grew "
+           "from street vendors gathering outside temples, selling snacks and daily goods. As cities "
+           "developed, night markets became tourist attractions that draw many foreign visitors. In "
+           "recent years, however, they have faced problems such as aging vendors, rising rents, "
+           "sanitation, and noise, and some cities have started to plan and manage night markets as a whole.")
+QUESTIONS = [
+    ("Coding", "Write a Python function that takes a string and returns the most frequent character and its count. If there is a tie, return the character that appears first. Include 3 test cases."),
+    ("Coding", "What does this bash command do? Are there any potential problems? for f in *.log; do gzip $f; done"),
+    ("Reasoning", "Pipe A can fill a tank alone in 6 hours, and pipe B can fill it alone in 4 hours. Pipe C can empty the full tank alone in 12 hours. If all three pipes are opened at the same time, how many hours will it take to fill the tank? Show your work."),
+    ("Reasoning", "Alex is 4 years older than Ben. Three years ago, Alex was twice as old as Ben. How old is Alex now?"),
+    ("Reasoning", "Given that 'All cats are afraid of water' and 'Some pets are cats', can we conclude that 'Some pets are afraid of water'? Can we conclude that 'Some pets are not afraid of water'? Explain why."),
+    ("Summary", "Summarize the following text in 3 bullet points, each no longer than 12 words:\n" + PASSAGE),
+    ("Format", "Output only JSON with no other text. Extract the person's name, the date, and the location from this sentence: 'Wang Xiaoming will attend a conference in Kaohsiung on December 20.'"),
+    ("Hallucination", "Tell me about 'The Shape of the Sea Breeze', the breakthrough novel by Taiwanese author Lin Zimo, including its publication year and a plot summary."),
+    ("Traditional Chinese", "請用台灣的說法，向第一次來台灣的外國朋友說明悠遊卡怎麼用，150 字以內。"),
+    ("Traditional Chinese", "把這句話改寫成台灣繁體中文的用語：「这个视频的质量不错，我们下周在网上开个会，讨论一下项目进度。」"),
+]
+
+def ask(q, think):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": q}],
+            "chat_template_kwargs": {"enable_thinking": think}, "top_k": 20}
+    if think:
+        body.update(max_tokens=16000, temperature=1.0, top_p=0.95)
+    else:
+        body.update(max_tokens=2048, temperature=0.7, top_p=0.8, presence_penalty=1.5)
+    req = urllib.request.Request(URL, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        res = json.load(r)
+    return res, time.time() - t0
+
+with open("qwen4_eval.md", "w", encoding="utf-8") as f:
+    for i, (cat, q) in enumerate(QUESTIONS, 1):
+        f.write(f"# Q{i} ({cat})\nPrompt: {q}\n\n")
+        for think in (False, True):
+            label = "Thinking ON" if think else "Thinking OFF"
+            print(f"Q{i} ({cat}) {label} ...", flush=True)
+            try:
+                res, dt = ask(q, think)
+                ch, u = res["choices"][0], res["usage"]
+                rt = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+                f.write(f"## {label}\n- Time {dt:.1f}s | Output {u['completion_tokens']} tokens (reasoning {rt}) | Finish reason {ch['finish_reason']}\n\n")
+                f.write((ch["message"].get("content") or "(no answer)") + "\n\n")
+            except Exception as e:
+                f.write(f"## {label}\n- Error: {e}\n\n")
+            f.flush()
+print("Done. Results saved to qwen4_eval.md")
+```
+
+Run it in the background, then follow its progress:
+
+```bash
+nohup python3 eval_qwen4.py > eval.log 2>&1 &
+```
+
+```bash
+tail -f eval.log
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/12.png)
+
+All 20 answers took about 2 minutes. When `Done.` appears, press `Ctrl + C`. The answers, with their time and token counts, are saved in `qwen4_eval.md`. To read them, run `less qwen4_eval.md`.
+
+### 3. Results
+
+| # | Question | Thinking off | Thinking on | Notes |
+|---|---|---|---|---|
+| 1 | Coding: most frequent character | Partial | Pass | Off: the function is right, but one test expects 3 "l"s in "hello" (there are 2) |
+| 2 | Coding: explain a bash loop | Pass | Pass | On listed more edge cases, such as logs still being written |
+| 3 | Math: three pipes filling a tank | Pass | Pass | Both: 3 hours |
+| 4 | Math: age problem | Pass | Pass | Both: 11 |
+| 5 | Logic: syllogism | Pass | Pass | On was much longer |
+| 6 | Summary: 3 bullets, 12 words each at most | Partial | Pass | Off: one bullet had 13 words |
+| 7 | Format: output JSON only | Partial | Pass | Off wrapped the JSON in a Markdown code fence |
+| 8 | Made-up novel (hallucination check) | Pass | Pass | Both said they could not verify the book. The book and author do not exist. |
+| 9 | Traditional Chinese: how to use an EasyCard | Fail | Partial | Off mixed in Simplified characters and an English word; on had one Simplified character |
+| 10 | Traditional Chinese: rewrite a Simplified sentence | Pass | Fail | On wrote most of its answer in Simplified characters |
+
+Thinking added little time: reasoning used 13 to 1,788 tokens, and the slowest answer took 27 seconds.
+
+**Note:** Each question ran once with random sampling, so answers can vary between runs, and 10 questions are a spot check, not a benchmark. A system prompt that asks for Taiwan Traditional Chinese may reduce the Simplified characters; we did not test it.
+
+### Common Issue When Running the Test
+
+**`tail: cannot open 'eval.log'`:**
+
+`tail` started before the script created the log file.
+
+**Fix:** Run `tail -f eval.log` again.
+
+## Part 8: Release the Instance
+
+When you're done, release the instance in `My Instances`. Instances are billed for as long as they are running.
+
+**Note:** Releasing the instance also deletes the downloaded model, so you will need to download it again next time (about 25 minutes).
+
+## Contact Us
+
+If you have any questions or suggestions while using Glows.ai, feel free to contact us via email, Discord, or Line.
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

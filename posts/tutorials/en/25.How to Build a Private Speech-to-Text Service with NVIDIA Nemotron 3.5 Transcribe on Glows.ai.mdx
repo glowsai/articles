@@ -1,0 +1,358 @@
+---
+id: nemotron_transcribe_speech_to_text
+title: "How to Build a Private Speech-to-Text Service with NVIDIA Nemotron 3.5 Transcribe (Tested on a Glows.ai L40S)"
+date: "2026-11-26 16:00"
+description: "Deploy the FP8 version of NVIDIA's open-source speech model Nemotron 3.5 Transcribe on a Glows.ai NVIDIA L40S (48GB) and serve it with vLLM as a private speech-to-text API, without an external transcription service."
+tags:
+  - Tutorial
+meta_title: 'Nemotron 3.5 Transcribe: Private Speech-to-Text | Glows.ai'
+meta_description: 'Learn how to build a private speech-to-text service with NVIDIA Nemotron 3.5 Transcribe on Glows.ai, and run transcription on your own deployment.'
+---
+
+This tutorial walks you through deploying NVIDIA's open-source speech model Nemotron 3.5 Transcribe on a single NVIDIA L40S (48GB) on [Glows.ai](https://glows.ai), and setting it up as a private speech-to-text API. The whole process takes about 20–30 minutes. At the end, you'll use a Python script to turn a recording into a transcript: a roughly 1-minute English conversation is transcribed in 2.9 seconds.
+
+This tutorial covers:
+
+- Creating an L40S container instance on Glows.ai
+- Connecting over SSH and checking the GPU environment
+- Installing system packages and setting the CUDA path
+- Installing the NeMo Speech and vLLM environment
+- Downloading the FP8 model
+- Starting the vLLM service in tmux
+- Uploading an audio file and testing transcription
+- How the L40S setup differs from the official commands
+- Exposing the API and releasing the instance
+
+Every command in this tutorial was run end to end on 2026-11-26 in the following environment:
+
+|Item|Version / Spec|
+|---|---|
+|GPU|NVIDIA L40S 48GB × 1 (Container)|
+|Image|CUDA 13.1|
+|NeMo Speech|commit 0305e4b15a|
+|vLLM|0.33.0|
+|Python|3.13.18 (installed by uv)|
+|Model|NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8|
+
+## Introduction to Nemotron 3.5 Transcribe
+
+[Nemotron 3.5 Transcribe](https://research.nvidia.com/labs/nemotron/NVIDIA-Nemotron-3.5-Transcribe/) is an open-source speech model NVIDIA released on 2026-10-28. You control its output with a text instruction, for example a verbatim transcript, a clean readable version without filler words, or a direct translation into English.
+
+- **Languages**: 40, including English, Mandarin, Japanese, and Korean
+- **Features**: transcription, speech translation, speaker labels for multi-speaker conversations, word-level timestamps
+- **Audio length**: up to 1 hour per request
+- **Model size**: about 34B total parameters (MoE architecture), with only about 4.3B active per inference
+- **License**: OpenMDW-1.1; check the terms yourself before commercial use
+
+### Why an L40S and the FP8 Version
+
+Although the model activates only about 4.3B parameters per inference, this deployment keeps all 34B parameters in GPU memory. In testing, the full BF16 version needs more than 75GB, and NVIDIA recommends a GPU with 80GB or more. An RTX 4090 (24GB) can't even fit the FP8 version.
+
+The official [FP8 version](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8) lists the L40S 48GB as supported. The model itself takes about 31GB, leaving enough room to process 1 hour of audio. In terms of accuracy, the FP8 version's average error rate is only about 1% higher (relative) than BF16. For deployment details, see the [NeMo Speech documentation](https://docs.nvidia.com/nemo/speech/nightly/speechlm2/nemotron_transcribe.html).
+
+## Prerequisites
+
+- Comfortable using a terminal and connecting over SSH
+- About 20–30 minutes (including the model download)
+- The L40S container instance costs 0.830 Credit/h, so this tutorial costs less than 0.5 Credit
+
+## Part 1: Create an L40S Container Instance
+
+Log in to Glows.ai, open `Create New`, and select the following in order:
+
+1. `Billing Method`: `Pay-as-you-go`
+2. `Accelerator Type`: `GPU`; `Workload Type`: `Training GPU`; `Region`: `Global`
+3. In the GPU list, select `NVIDIA L40S PCIe`
+4. In the image section, switch to `Official`, search for `cuda 13.1`, and select **img-nrpyobq6 (CUDA 13.1)**
+5. Click `Complete Checkout` in the bottom-right corner
+
+Be sure to choose the CUDA 13.1 image. FlashInfer needs CUDA 13's `nvcc` to compile kernels later, and this image already includes it. The instance comes with a 200GB disk by default, which is plenty for the model (35GB) and the environment.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/01.png)
+
+On the day of testing (2026-11-26), the platform listed 12 vCPU, 80GB RAM, 200GB Storage at 0.830 Credit/h. Check the platform page for current pricing and available regions.
+
+## Part 2: Connect over SSH and Check the GPU Environment
+
+Once the instance status changes to Running, copy the SSH command and password from the instance page and connect from your own computer:
+
+```bash
+ssh -p <port> root@<host>
+```
+
+`<port>` and `<host>` are placeholders; replace them with the values shown on your instance page. The first time you connect, you'll be asked whether to trust the host. Type `yes`, then paste the password (nothing is shown on screen while you type).
+
+![](../../img/tutorials-images/25.NemotronTranscribe/02.png)
+
+After connecting, check the GPU:
+
+```bash
+nvidia-smi
+```
+
+You should see **NVIDIA L40S**, **46068MiB** of memory, and **CUDA Version: 13.1** in the top-right corner.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/03.png)
+
+## Part 3: Install System Packages and Set the CUDA Path
+
+First use apt to install `ffmpeg` (for audio conversion) and `tmux` (to keep the service running in the background), then set the CUDA path. **Don't reverse this order**:
+
+```bash
+apt update && apt install -y --no-install-recommends ffmpeg tmux
+export LD_LIBRARY_PATH=/usr/local/cuda/compat:$LD_LIBRARY_PATH
+export PATH=/usr/local/cuda/bin:$PATH
+```
+
+![](../../img/tutorials-images/25.NemotronTranscribe/04.png)
+
+Why set `LD_LIBRARY_PATH`: this machine's driver is version 575, which only supports up to CUDA 12.9 on its own. The image runs CUDA 13 through its built-in forward-compatibility libraries. Installing packages with apt rebuilds the system's library index, which makes the system fall back to the older driver, so you need to explicitly give `/usr/local/cuda/compat` priority.
+
+Confirm that the setting took effect:
+
+```bash
+echo $LD_LIBRARY_PATH
+```
+
+If the output starts with `/usr/local/cuda/compat`, you're all set.
+
+**Note:** `export` only applies to the current terminal window. Whenever you open a new window, log in again, or start the service, you need to set it again (the command in Part 6 already includes it).
+
+### Common Issue With the CUDA Setup
+
+**Startup fails with `The NVIDIA driver on your system is too old (found version 12090)`, or `nvidia-smi` shows CUDA Version 12.9:**
+
+The CUDA compatibility libraries aren't set, so the system is using the 575 driver.
+
+**Fix:** In the same window, run `export LD_LIBRARY_PATH=/usr/local/cuda/compat:$LD_LIBRARY_PATH`, then start again. After this, `nvidia-smi` shows 13.1.
+
+## Part 4: Install the NeMo Speech and vLLM Environment
+
+Use uv to create a separate Python 3.13 environment and install vLLM and related packages from NeMo Speech's lock file. Paste the whole block and press Enter:
+
+```bash
+deactivate 2>/dev/null; conda deactivate 2>/dev/null
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+git clone https://github.com/NVIDIA-NeMo/Speech.git nemo-speech
+cd nemo-speech && git checkout 0305e4b15a
+uv venv --python 3.13 .venv
+UV_PROJECT_ENVIRONMENT=$PWD/.venv uv sync --extra asr --extra vllm --locked --no-install-project
+uv pip install --python .venv/bin/python --no-deps -e .
+uv pip install --python .venv/bin/python --no-deps av==19.0.2
+uv pip install --python .venv/bin/python --no-deps opencv-python-headless==5.0.0.93
+source .venv/bin/activate
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+A few key points:
+
+- The first line exits the `workenv` that the image activates by default, to avoid package version conflicts.
+- `git checkout 0305e4b15a` pins NeMo Speech to the version tested in this tutorial. Without it, a later NeMo update could install a different vLLM version.
+- If the last line prints `True NVIDIA L40S`, the installation succeeded, and the prompt changes to `(.venv) root@...:~/nemo-speech#`.
+
+In testing this took about 1–2 minutes. It's normal for a long list of package names to scroll by during installation.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/05.png)
+
+## Part 5: Download the FP8 Model
+
+Inside the `~/nemo-speech` folder, run:
+
+```bash
+hf download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8 \
+  --local-dir ./NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8
+```
+
+That's 26 files, about 34.7GB, which took about 6 minutes in testing. Once you see `Download complete` and the file path, it's done.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/06.png)
+
+Seeing `You are sending unauthenticated requests to the HF Hub` during the download is normal: this model can be downloaded without logging in to Hugging Face, it may just be a little slower.
+
+## Part 6: Start the vLLM Service in tmux
+
+The vLLM service needs to stay running, so run it in tmux; it keeps going even if SSH disconnects. First open a tmux session named `serve`:
+
+```bash
+tmux new -s serve
+```
+
+![](../../img/tutorials-images/25.NemotronTranscribe/07.png)
+
+When the green status bar appears at the bottom of the screen, paste the whole block below:
+
+```bash
+cd ~/nemo-speech && source .venv/bin/activate
+export LD_LIBRARY_PATH=/usr/local/cuda/compat:$LD_LIBRARY_PATH
+export PATH=/usr/local/cuda/bin:$PATH
+export VLLM_PLUGINS=nemo_speechlm
+export VLLM_MAX_AUDIO_DECODE_DURATION_S=3600
+export VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=180
+export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_DISABLED_KERNELS=FlashInferFP8ScaledMMLinearKernel
+
+vllm serve ./NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8 \
+  --served-model-name nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8 \
+  --trust-remote-code --dtype bfloat16 --kv-cache-dtype auto --gpu-memory-utilization 0.92 \
+  --max-model-len 65536 --max-num-batched-tokens 4096 --max-num-seqs 64 \
+  --enable-chunked-prefill --no-enable-prefix-caching \
+  --mm-processor-cache-gb 0 --no-async-scheduling \
+  --limit-mm-per-prompt '{"audio":{"count":1,"length":57600000}}' \
+  --reasoning-parser nemotron_v3 \
+  --trust-request-mm-kwargs
+```
+
+The first startup compiles kernels on the spot, which took about 3–4 minutes in testing, and it pauses for a while at `JIT kernel warmup`. When you see `Application startup complete`, the service is up and running on port 8000. Later restarts use the cache and take about 40 seconds.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/08.png)
+
+Some warnings appear during startup. You can safely ignore these: `deprecated`, the tokenizer's `incorrect regex pattern`, and `Using default MoE config` / `Using default Mamba SSU config` (these only mean there's no tuned performance config for the L40S).
+
+To leave tmux: press `Ctrl+b`, release, then press `d`. If nothing happens, just open a new terminal window and SSH in again. The service keeps running in tmux and isn't affected.
+
+**Note:** Don't press `Ctrl+C` in the service window; that stops the service. To come back and view the service log later, run `tmux attach -t serve`.
+
+### Common Issue With tmux
+
+**Pressing `Ctrl+b` does nothing:**
+
+You pressed `⌘ + b`, or pressed all three keys at once.
+
+**Fix:** Hold Control and press `b`, release both, then press `d`. Or just SSH in again.
+
+## Part 7: Upload an Audio File and Test Transcription
+
+In a window **that isn't the tmux session** (or a new window after logging in again), confirm that the service is reachable:
+
+```bash
+curl -s localhost:8000/v1/models | head -c 100; echo
+```
+
+If it prints `{"object":"list","data":[{"id":"nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8"...`, the service is working.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/09.png)
+
+### 1. Upload an Audio File
+
+On **your own computer**, open another terminal and upload the recording with `scp` (m4a, mp3, and wav all work):
+
+```bash
+scp -P <port> "<audio file path>" root@<host>:/root/en.m4a
+```
+
+`<port>` and `<host>` are the same as for SSH in Part 2. Note that `scp` uses an uppercase `-P`, while `ssh` uses a lowercase `-p`. If the path contains spaces, wrap it in double quotes.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/10.png)
+
+### 2. Convert and Transcribe
+
+Back on the instance, first convert the audio to 16kHz mono WAV as used in the official example, then create the transcription script and run it:
+
+```bash
+cd /root && ffmpeg -y -loglevel error -i en.m4a -ar 16000 -ac 1 en.wav
+
+cat > /root/transcribe.py << 'EOF'
+import base64, sys, time
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")
+path = sys.argv[1] if len(sys.argv) > 1 else "test.wav"
+prompt = sys.argv[2] if len(sys.argv) > 2 else "Transcribe the following audio."
+audio = base64.b64encode(open(path, "rb").read()).decode()
+
+t = time.time()
+r = client.chat.completions.create(
+    model="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8",
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "audio_url", "audio_url": {"url": f"data:audio/wav;base64,{audio}"}},
+    ]}],
+    temperature=0,
+    max_tokens=16384,
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}, "skip_special_tokens": False},
+)
+print(r.choices[0].message.content)
+print(f"\nfinish_reason: {r.choices[0].finish_reason} | {time.time() - t:.1f}s")
+EOF
+
+~/nemo-speech/.venv/bin/python /root/transcribe.py /root/en.wav
+```
+
+If it prints the transcript and the last line shows `finish_reason: stop` with the elapsed seconds, it worked. Test results:
+
+![](../../img/tutorials-images/25.NemotronTranscribe/11.png)
+
+|Audio|Transcription Time|
+|---|---|
+|About 1 minute of English conversation (first request, including warm-up)|2.9 seconds|
+|8-minute meeting recording|9.4 seconds|
+
+Key points about the script:
+
+- `enable_thinking: False` is required. Without it, the model "thinks" first and the transcript comes back empty.
+- The default is a **verbatim transcript**, which keeps filler words like "uh" and "um".
+- The second argument lets you change the prompt. Note: in testing, an English prompt on a Chinese recording made the model output an English translation directly. For prompts for a readable version, a specific language, or translation, see the [FP8 model page](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8).
+
+### Common Issues When Transcribing
+
+**The transcript is empty (`content` is `None`):**
+
+Thinking wasn't turned off, so the text went to the reasoning field.
+
+**Fix:** Add `"chat_template_kwargs": {"enable_thinking": False}` to the request.
+
+**`Connection error`:**
+
+The service hasn't finished starting, or it has stopped.
+
+**Fix:** Run `tmux attach -t serve`, check the last few lines, and wait for `Application startup complete`.
+
+**A Chinese recording comes out in English:**
+
+The English prompt made the model translate.
+
+**Fix:** Adjust the prompt following the language settings in the model card.
+
+**`finish_reason: length`:**
+
+The output exceeded `max_tokens` and was cut off.
+
+**Fix:** Increase `max_tokens` in the script.
+
+## Part 8: L40S Notes: Differences From the Official Commands
+
+The startup command in the official model card was tested on an RTX PRO 6000 Blackwell (96GB). Running it as-is on an L40S causes the problems below; the commands in this tutorial already fix all of them:
+
+|Official Command|Problem on the L40S|What This Tutorial Does|
+|---|---|---|
+|`--speculative-config` (MTP 8 tokens)|FlashInfer errors during startup warm-up: `q_len_per_req=9 requires kv_len >= q_len_per_req`|Removed, which turns off speculative decoding; decoding is a bit slower|
+|`--use-replayssm`, `--mamba-backend flashinfer`|Kernel compilation fails: `griddepcontrol requires .target sm_90` (the L40S is sm_89)|Removed; uses the default Triton Mamba implementation instead|
+|`--middleware ...ctc_timestamp_middleware`|Any request with audio returns 400: `the JSON object must be str, bytes or bytearray, not tuple`|Removed; as a result, word timestamps aren't available through the API|
+|`--gpu-memory-utilization 0.85`|Space is tight on 48GB after loading the model|Raised to 0.92, giving 6.5GB of KV cache|
+|`--mamba-cache-mode none`|Deprecated in vLLM 0.33 and has no effect|Removed|
+
+Two more points:
+
+- **vLLM version**: The model card says vLLM 0.32.0, but NeMo Speech's lock file installs 0.33.0. The 400 error from the middleware (third row) is likely related to this version difference.
+- **CUDA compatibility libraries**: See Part 3. After installing any package with apt, you need to set `LD_LIBRARY_PATH` to keep using CUDA 13.
+
+## Part 9: Expose the API and Release the Instance
+
+After these steps, you have a speech-to-text API running on your own GPU, and your recordings never go to a third party. To let outside programs call it, use `New Port Forwarding` on the instance page to expose port 8000.
+
+![](../../img/tutorials-images/25.NemotronTranscribe/12.png)
+
+**Note:** The startup command above doesn't set a password, so anyone with the URL can use the service once it's exposed. Before exposing it, add `--api-key <your-key>` to `vllm serve`, and change `api_key` in the script to the same value.
+
+When you're done testing, remember to go back to the platform and click `Release` to release the instance. Glows.ai bills by the second, and charges continue as long as the instance exists. Releasing it clears the model and environment from the disk; if you want to keep them, store them on Datadrive or take a Snapshot first.
+
+## Contact Us
+
+If you have any questions or suggestions while using Glows.ai, feel free to contact us via email, Discord, or Line.
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)

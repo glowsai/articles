@@ -1,0 +1,514 @@
+---
+id: qwen4_35b_a3b_vllm_l40s
+title: "vLLM で Qwen4-35B-A3B-FP8 を L40S 1 枚で動かす方法（Glows.ai で実測）"
+date: "2026-12-17 18:00"
+description: "Glows.ai の L40S 仮想マシンで、35B パラメータの MoE モデル Qwen4-35B-A3B-FP8 を vLLM で動かし、vllm bench serve で速度を測定して、思考モードのオン・オフで回答品質を確認します。実測では、1 ユーザーで毎秒約 89 トークン、16 ユーザー同時で合計毎秒約 499 トークンでした。"
+tags:
+  - Tutorial
+meta_title: 'L40S と vLLM で Qwen4-35B-A3B-FP8 を動かす｜Glows.ai'
+meta_description: 'Glows.ai の L40S で vLLM を使って Qwen4-35B-A3B-FP8 を動かし、1〜16 ユーザー同時利用時の速度と、思考モードのオン・オフによる回答品質を比較する方法を解説します。'
+---
+
+このチュートリアルでは、[Glows.ai](https://glows.ai) の L40S 仮想マシンで、35B パラメータの MoE モデル Qwen4-35B-A3B-FP8 を vLLM で動かし、速度と回答品質を確認する方法を解説します。
+
+実測では、1 ユーザーで毎秒約 89 トークン、16 ユーザー同時で合計毎秒約 499 トークンでした。英語では数学、論理、事実確認の質問にすべて正しく答えましたが、繁体字中国語では簡体字が混ざることがありました。全体の所要時間は約 1 時間で、その大半は 60 GB のモデルのダウンロード待ちです。
+
+このチュートリアルの内容は以下のとおりです。
+
+- Glows.ai で L40S 仮想マシンを作成する
+- SSH で接続して Hugging Face トークンを設定する
+- モデルをダウンロードする
+- vLLM サーバーを起動する
+- テストリクエストを送る
+- 速度を測定する
+- 回答品質を評価する
+- インスタンスを解放する
+
+## Qwen4-35B-A3B の紹介
+
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** は Qwen チームが Apache-2.0 ライセンスで公開しているオープンモデルです。Mixture-of-Experts（MoE）モデルで、パラメータは全体で 35B ありますが、1 トークンごとに有効になるのは約 3B だけなので、サイズのわりに生成が速いのが特長です。ネイティブのコンテキスト長は 1,048,576 トークンです。
+
+このチュートリアルでは FP8 版を使い、OpenAI 互換 API を提供するオープンソースの推論エンジン [vLLM](https://github.com/vllm-project/vllm) でサービスを立ち上げます。
+
+[vLLM のレシピ](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)に記載されたモデルの要件と、このチュートリアルで使う Glows.ai の仮想マシンの比較です。
+
+| | Qwen4-35B-A3B-FP8 の要件 | このチュートリアルの Glows.ai VM |
+|---|---|---|
+| GPU メモリ | FP8 の重みで約 39.7 GB | NVIDIA L40S、48 GB |
+| システムメモリ | N-gram テーブル用に約 20.5 GB（vLLM はこれをシステムメモリに置きます） | 80 GB |
+| ディスク | ダウンロードに約 60 GB | 200 GB |
+| vLLM | 0.36.0 以降（nightly）、または `vllm/vllm-openai:qwen4` Docker イメージ | `vllm/vllm-openai:qwen4`（build 0.1.dev26393） |
+| NVIDIA ドライバー | — | 580.126.09（プリインストール済み） |
+
+vLLM のレシピには H100 や B200 などの Hopper・Blackwell 世代の GPU が記載されています。L40S は Ada アーキテクチャでこのリストには含まれていませんが、パート 4 の設定で実際にモデルを動かせました。
+
+## 事前準備
+
+- 約 1 時間（大半はモデルのダウンロード時間）
+- L40S 仮想マシンの料金は 0.830 Credit/h で、このチュートリアル全体で約 1 Credit
+- アクセストークンを作成するための Hugging Face アカウント
+
+## パート 1：Glows.ai で仮想マシンを作成する
+
+### 1. インスタンスを作成する
+
+`Create New` をクリックしてインスタンスの作成を始めます。
+
+1. GPU Model で **NVIDIA L40S PCIe**（48 GB VRAM、12 vCPUs、80 GB メモリ、200 GB ストレージ）を選びます。このチュートリアルでは TW-04 リージョンを使います
+2. `Official` タブで `Type` を `Virtual Machine` にし、**Ubuntu 24.04 Docker NV580** イメージ（img-5yp65oq8）を選びます。このイメージには NVIDIA ドライバー 580、Docker、NVIDIA Container Toolkit がプリインストールされています
+3. `Complete Checkout` をクリックします。料金は 0.830 Credit/h です
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/01.png)
+
+**仮想マシンを使う理由：** vLLM 用の公式 Qwen4 イメージは Docker で動きます。コンテナインスタンスはそれ自体がコンテナなので、通常はその中で Docker を動かせません。
+
+### 2. 接続情報を確認する
+
+インスタンスが起動したら、`My Instances` で開きます。`Access` タブに SSH コマンドとパスワードが表示されます。このイメージのログインユーザーは `glows` です。
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/02.png)
+
+## パート 2：接続して Hugging Face トークンを設定する
+
+### 1. SSH で接続する
+
+`My Instances` の SSH コマンドで接続します（`<PORT>` と `<HOST>` は自分のインスタンスの値に置き換えてください）。
+
+```bash
+ssh -p <PORT> glows@<HOST>
+```
+
+パスワードは `My Instances` に表示されているものです。この仮想マシンの `sudo` パスワードも同じです。
+
+### 2. Hugging Face トークンを設定する
+
+モデルは公開されているので、トークンは必須ではありません。ただし、トークンがないと Hugging Face が大きなダウンロードを遅くしたり止めたりすることがあります。実測では、トークンなしで vLLM 自身がダウンロードしたときは約 22 MB/s で、警告も表示されました。パート 3 のトークンありのダウンロードは約 44 MB/s でした。
+
+1. [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) で **Read** 権限のトークンを作成します
+2. SSH セッションで次を実行します（`<YOUR_TOKEN>` は自分のトークンに置き換えてください）。
+
+```bash
+export HF_TOKEN=<YOUR_TOKEN>
+echo ${#HF_TOKEN}
+```
+
+2 行目はトークンの長さを表示します。`0` と表示された場合は、トークンが設定されていません。
+
+**注意：** `export` は現在の SSH セッションでのみ有効です。再接続したときは、もう一度実行してください。
+
+## パート 3：モデルをダウンロードする
+
+vLLM を起動する前にモデルをダウンロードしておきます。vLLM が起動中に自分でモデルをダウンロードし、それが 10 分を超えると vLLM は停止します（パート 4 のよくある問題を参照）。
+
+### 1. ダウンロードを開始する
+
+SSH 接続が切れてもダウンロードが続くように、バックグラウンドのコンテナで実行します。
+
+```bash
+sudo docker run -d --name hf-download \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e HF_TOKEN=$HF_TOKEN \
+  --entrypoint hf \
+  vllm/vllm-openai:qwen4 download Qwen/Qwen4-35B-A3B-FP8
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/03.png)
+
+長いコンテナ ID が表示されたら、ダウンロードが始まっています。
+
+- `sudo` はパスワードを求めます。SSH のパスワードを入力してください
+- 初回は Docker が `vllm/vllm-openai:qwen4` イメージもダウンロードするため、数分かかります
+- `--entrypoint hf` で vLLM イメージに付属する Hugging Face のダウンロードツールを使うので、別途インストールする必要はありません
+- モデルは `~/.cache/huggingface` に保存され、パート 4 で vLLM がここから読み込みます
+
+### 2. 進捗を確認する
+
+数分おきに、ダウンロードフォルダのサイズと、ダウンロード用コンテナが終了したかを確認します。
+
+```bash
+sudo du -sh ~/.cache/huggingface
+sudo docker ps -a
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/04.png)
+
+フォルダが約 61 GB になり、`hf-download` の `STATUS` が **Exited (0)** になればダウンロード完了です。約 44 MB/s の場合、全体で約 25 分かかります。
+
+終了したダウンロード用コンテナを削除します。
+
+```bash
+sudo docker rm hf-download
+```
+
+### モデルのダウンロードでよくある問題
+
+**sudo コマンドのあとに `Sorry, try again` と表示される：**
+
+パスワードが間違っています。`sudo` のパスワードは `My Instances` に表示されている SSH のパスワードです。
+
+**解決方法：** もう一度コマンドを実行し、SSH のパスワードを入力してください。
+
+**`sudo docker logs hf-download` に進捗が表示されない：**
+
+ダウンロードツールはバックグラウンドで動くとプログレスバーを表示しないため、ログには少しの情報しか出ません。
+
+**解決方法：** 代わりに `sudo du -sh ~/.cache/huggingface` でダウンロードフォルダのサイズを確認してください。
+
+## パート 4：vLLM を起動する
+
+### 1. サーバーを起動する
+
+公式の `vllm/vllm-openai:qwen4` イメージで vLLM を起動します。
+
+```bash
+sudo docker run -d --name qwen4 --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e VLLM_USE_RUST_FRONTEND=1 \
+  -e HF_TOKEN=$HF_TOKEN \
+  vllm/vllm-openai:qwen4 Qwen/Qwen4-35B-A3B-FP8 \
+  --trust-remote-code --enable-prefix-caching \
+  --max-model-len 8192 --gpu-memory-utilization 0.95 --max-num-seqs 16 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --disable-flashinfer-autotune --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
+```
+
+主なパラメータ：
+
+| パラメータ | 説明 |
+|---|---|
+| `-v ~/.cache/huggingface:/root/.cache/huggingface` | パート 3 でダウンロードしたモデルを使う |
+| `-p 8000:8000` | 8000 番ポートで API を提供する |
+| `--max-model-len 8192` | 1 リクエストの最大長（プロンプトと回答の合計トークン数） |
+| `--gpu-memory-utilization 0.95` | GPU メモリの 95% を vLLM に使わせる |
+| `--max-num-seqs 16` | 最大 16 件のリクエストを同時に処理する |
+| `--limit-mm-per-prompt '{"image":0,"video":0}'` | テキストのみにして GPU メモリを節約する |
+| `--kv-cache-dtype nvfp4` | KV キャッシュをコンパクトな形式で保存し、より多くのリクエストを収める |
+| `--reasoning-parser qwen4` | モデルの思考内容を回答とは分けて返す |
+
+これらはパート 6 の速度テスト用の設定です。パート 7 では、長い回答向けの設定でサーバーを起動し直します。
+
+### 2. サーバーの起動を待つ
+
+ログを表示します。
+
+```bash
+sudo docker logs -f qwen4
+```
+
+モデルをダウンロード済みの状態で、起動には実測で約 7.5 分かかりました。モデルの読み込みに約 4 分、KV キャッシュの準備とウォームアップに約 3 分です。`OpenAI server is ready to accept requests` と表示されたら準備完了です。
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/05.png)
+
+`GPU KV cache size: 141,154 tokens` と `Maximum concurrency for 8,192 tokens per request: 17.23x` は、8,192 トークンいっぱいのリクエストを約 17 件同時に収められることを意味します。
+
+`Ctrl + C` でログ表示を終了します。サーバーは動き続けます。
+
+**注意：** ログには `Using default MoE config. Performance might be sub-optimal!` も表示されます。vLLM には L40S 向けに調整された MoE 設定がまだありません。サーバーは正常に動作し、パート 6 の速度はすべてこの警告が出た状態で測定しました。
+
+### 3. GPU を確認する
+
+次を実行します。
+
+```bash
+nvidia-smi
+sudo docker ps
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/06.png)
+
+- `nvidia-smi`：L40S のメモリのうち約 43 GB が使用中で、すべて `VLLM::EngineCore` によるものです。vLLM は起動時にモデルと KV キャッシュのために GPU メモリの大部分を確保するので、リクエストがなくてもこれは正常です
+- `docker ps`：`qwen4` コンテナが `Up` で、8000 番ポートで待ち受けています
+
+### vLLM の起動でよくある問題
+
+**vLLM がちょうど 10 分で停止する：**
+
+ログに `engine input registration timed out after 600s` と表示されます。10 分の起動制限が切れたとき、vLLM はまだモデルをダウンロード中でした。
+
+**解決方法：** `sudo docker rm -f qwen4` でコンテナを削除し、先にモデルをダウンロード（パート 3）してから、もう一度 vLLM を起動してください。
+
+**ログに `You are sending unauthenticated requests to the HF Hub` と表示される：**
+
+`HF_TOKEN` が設定されていないため、Hugging Face がダウンロードを遅くすることがあります。
+
+**解決方法：** `sudo docker rm -f qwen4` でコンテナを削除し、トークンを設定（パート 2）してから、もう一度 vLLM を起動してください。
+
+## パート 5：テストリクエストを送る
+
+OpenAI 互換 API にチャットリクエストを 1 件送ります。`enable_thinking` を `false` にすると思考モードがオフになり、モデルはすぐに回答します。
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen/Qwen4-35B-A3B-FP8",
+       "messages":[{"role":"user","content":"用一句話介紹台北"}],
+       "max_tokens":512,
+       "chat_template_kwargs":{"enable_thinking":false}}' \
+  | python3 -m json.tool
+```
+
+このプロンプトは、中国語で台北を一文で紹介するよう求めています。
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/07.png)
+
+`python3 -m json.tool` は中国語の文字を `\u` コードで表示します。デコードした回答は次のとおりです。
+
+```text
+台北是台灣的樞紐城市，以多元的中式與台式小吃、便捷的都會交通及緊鄰的自然景觀（如陽明山）聞名，是一座將傳統文化與現代節奏緊密交織的城市。
+```
+
+日本語訳：台北は台湾の中心都市で、中華料理や台湾料理の多彩な屋台グルメ、便利な都市交通、陽明山などすぐ近くの自然で知られ、伝統文化と現代のリズムが密接に織り合わさった都市です。
+
+レスポンスで注目したいフィールド：
+
+| フィールド | 値 | 意味 |
+|---|---|---|
+| `finish_reason` | `stop` | モデルが自分で回答を終えた |
+| `reasoning` | `null` | 思考モードがオフなので思考内容はない |
+| `completion_tokens` | 47 | 回答の長さ |
+| `reasoning_tokens` | 0 | 思考にトークンを使っていない |
+
+### リクエスト送信でよくある問題
+
+**中国語が `\u` コードで表示される：**
+
+`python3 -m json.tool` は、デフォルトで ASCII 以外の文字をエスケープします。
+
+**解決方法：** コマンドの最後に `--no-ensure-ascii` を付けてください：`| python3 -m json.tool --no-ensure-ascii`
+
+## パート 6：速度を測定する
+
+L40S 1 枚で、合計の出力速度は 1 ユーザーの毎秒 89 トークンから、16 ユーザー同時の毎秒 499 トークンまで上がり、16 ユーザー同時でも 1 人あたり毎秒約 34 トークンを維持しました。
+
+### 1. 1 ユーザーでテストする
+
+コンテナ内で vLLM 組み込みのベンチマークを実行します。
+
+```bash
+sudo docker exec qwen4 vllm bench serve \
+  --model Qwen/Qwen4-35B-A3B-FP8 \
+  --dataset-name random --random-input-len 1024 --random-output-len 256 \
+  --ignore-eos --num-prompts 20 --max-concurrency 1
+```
+
+| パラメータ | 説明 |
+|---|---|
+| `--dataset-name random` | ランダムなテキストをプロンプトに使う |
+| `--random-input-len 1024` | 1 リクエストあたり約 1,024 入力トークン |
+| `--random-output-len 256` と `--ignore-eos` | すべての回答をちょうど 256 トークンにして、各回の結果を比較できるようにする |
+| `--num-prompts 20` | 合計 20 件のリクエストを送る |
+| `--max-concurrency 1` | 1 件ずつ送る（1 ユーザーを想定） |
+
+テストは約 1 分で終わり、最後に結果が表示されます。
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/08.png)
+
+- **Output token throughput**：合計の出力速度、毎秒 88.73 トークン
+- **Median TTFT**（最初のトークンまでの時間）：回答が始まるまで 170 ms
+- **Mean TPOT**（出力トークンあたりの時間）：10.18 ms で、このユーザーにとっては毎秒約 98 トークン
+
+### 2. 複数ユーザーでテストする
+
+同じテストを 4、8、16 ユーザー同時で実行します。`sed` で各回の結果部分だけを表示します。
+
+```bash
+for c in 4 8 16; do
+  echo "===== $c users ====="
+  sudo docker exec qwen4 vllm bench serve \
+    --model Qwen/Qwen4-35B-A3B-FP8 \
+    --dataset-name random --random-input-len 1024 --random-output-len 256 \
+    --ignore-eos --num-prompts $((c*5)) --max-concurrency $c \
+    2>&1 | sed -n '/Serving Benchmark Result/,$p'
+done
+```
+
+各回 20〜45 秒かかります。16 ユーザー同時の結果：
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/09.png)
+
+### 3. 結果
+
+| 同時ユーザー数 | 合計出力（tokens/s） | 1 人あたり（tokens/s） | 最初のトークンまでの時間（中央値） | 最初のトークンまでの時間（P99） |
+|---|---|---|---|---|
+| 1 | **88.7** | 約 98 | 0.17 秒 | 1.95 秒 |
+| 4 | **246.9** | 約 68 | 0.38 秒 | 0.58 秒 |
+| 8 | **353.1** | 約 48 | 0.48 秒 | 0.91 秒 |
+| 16 | **498.9** | 約 34 | 0.51 秒 | 1.71 秒 |
+
+1 人あたり = 1,000 ÷ mean TPOT（ミリ秒）。どの回もすべてのリクエストが成功しました。
+
+同時に使うユーザーが増えると、1 人あたりの出力速度はやや下がりますが、全体のスループットは増え続けます。
+
+**コスト：** 0.830 Credit/h の場合、16 ユーザー同時で 1 時間に約 180 万出力トークンを生成し、100 万出力トークンあたり約 0.46 Credit です。1 ユーザーの場合は 100 万出力トークンあたり約 2.6 Credit です。入力トークンは含めていません。
+
+**テスト条件：** マルチトークン予測（投機的デコーディング）はオフで、vLLM はデフォルトの MoE 設定を使いました（パート 4 の注意を参照）。これらを調整して速度が上がるかはテストしていません。
+
+### 速度測定でよくある問題
+
+**ループの表示が `===== 4 users =====` のまましばらく変わらない：**
+
+`sed` は各回のテストが終わってから結果を表示します。
+
+**解決方法：** そのまま待ってください。各回 20〜45 秒かかります。
+
+## パート 7：回答品質を評価する
+
+英語では、どちらのモードも数学、論理、事実確認の質問に正しく答え、思考モードのほうが厳密な指示によく従いました。繁体字中国語では、どちらのモードも簡体字が混ざることがありました。
+
+### 1. 長い回答向けに vLLM を起動し直す
+
+思考モードがオンの場合、モデルは回答の前に数千トークン考えることがあります。パート 4 のサーバーを削除し、リクエストの上限を長くして起動し直します。
+
+```bash
+sudo docker rm -f qwen4
+
+sudo docker run -d --name qwen4 --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -e VLLM_USE_RUST_FRONTEND=1 \
+  -e HF_TOKEN=$HF_TOKEN \
+  vllm/vllm-openai:qwen4 Qwen/Qwen4-35B-A3B-FP8 \
+  --trust-remote-code --enable-prefix-caching \
+  --max-model-len 32768 --gpu-memory-utilization 0.95 --max-num-seqs 4 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --disable-flashinfer-autotune --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/10.png)
+
+パート 4 からの変更点：
+
+| パラメータ | パート 4 | パート 7 | 理由 |
+|---|---|---|---|
+| `--max-model-len` | 8192 | 32768 | 長い思考に対応する |
+| `--max-num-seqs` | 16 | 4 | 同時リクエスト数を減らし、1 件あたりを長くできるようにする |
+| `--kv-cache-dtype` | nvfp4 | fp8 | 起動ログに nvfp4 は精度が下がる可能性があると警告が出る |
+
+起動には再び約 8 分かかります。ログ全体を追わずにサーバーの準備ができたかを確認するには、次を実行します。
+
+```bash
+sudo docker logs qwen4 2>&1 | grep -E "ready to accept|GPU KV cache size|rror" | tail -5
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/11.png)
+
+出力に `OpenAI server is ready to accept requests` が含まれていれば次に進みます。`rror` は `Error` と `error` の両方を含む行にも一致するので、問題があれば同じコマンドで確認できます。この設定では KV キャッシュに 296,041 トークンが収まり、32,768 トークンのリクエストを約 9 件同時に処理できます。
+
+### 2. テストスクリプトを実行する
+
+このスクリプトは 10 問の質問を、思考モードのオフとオンでそれぞれ 1 回ずつ、model card が推奨するサンプリング設定で送ります。コーディング、数学と論理、要約、厳密な出力形式、架空の事実、繁体字中国語を扱います。
+
+次のスクリプトを `eval_qwen4.py` として保存します（例：`nano eval_qwen4.py`）。
+
+```python
+import json, time, urllib.request
+
+URL = "http://localhost:8000/v1/chat/completions"
+MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+PASSAGE = ("Night markets are a common part of everyday culture in Taiwan. Early night markets grew "
+           "from street vendors gathering outside temples, selling snacks and daily goods. As cities "
+           "developed, night markets became tourist attractions that draw many foreign visitors. In "
+           "recent years, however, they have faced problems such as aging vendors, rising rents, "
+           "sanitation, and noise, and some cities have started to plan and manage night markets as a whole.")
+QUESTIONS = [
+    ("Coding", "Write a Python function that takes a string and returns the most frequent character and its count. If there is a tie, return the character that appears first. Include 3 test cases."),
+    ("Coding", "What does this bash command do? Are there any potential problems? for f in *.log; do gzip $f; done"),
+    ("Reasoning", "Pipe A can fill a tank alone in 6 hours, and pipe B can fill it alone in 4 hours. Pipe C can empty the full tank alone in 12 hours. If all three pipes are opened at the same time, how many hours will it take to fill the tank? Show your work."),
+    ("Reasoning", "Alex is 4 years older than Ben. Three years ago, Alex was twice as old as Ben. How old is Alex now?"),
+    ("Reasoning", "Given that 'All cats are afraid of water' and 'Some pets are cats', can we conclude that 'Some pets are afraid of water'? Can we conclude that 'Some pets are not afraid of water'? Explain why."),
+    ("Summary", "Summarize the following text in 3 bullet points, each no longer than 12 words:\n" + PASSAGE),
+    ("Format", "Output only JSON with no other text. Extract the person's name, the date, and the location from this sentence: 'Wang Xiaoming will attend a conference in Kaohsiung on December 20.'"),
+    ("Hallucination", "Tell me about 'The Shape of the Sea Breeze', the breakthrough novel by Taiwanese author Lin Zimo, including its publication year and a plot summary."),
+    ("Traditional Chinese", "請用台灣的說法，向第一次來台灣的外國朋友說明悠遊卡怎麼用，150 字以內。"),
+    ("Traditional Chinese", "把這句話改寫成台灣繁體中文的用語：「这个视频的质量不错，我们下周在网上开个会，讨论一下项目进度。」"),
+]
+
+def ask(q, think):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": q}],
+            "chat_template_kwargs": {"enable_thinking": think}, "top_k": 20}
+    if think:
+        body.update(max_tokens=16000, temperature=1.0, top_p=0.95)
+    else:
+        body.update(max_tokens=2048, temperature=0.7, top_p=0.8, presence_penalty=1.5)
+    req = urllib.request.Request(URL, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        res = json.load(r)
+    return res, time.time() - t0
+
+with open("qwen4_eval.md", "w", encoding="utf-8") as f:
+    for i, (cat, q) in enumerate(QUESTIONS, 1):
+        f.write(f"# Q{i} ({cat})\nPrompt: {q}\n\n")
+        for think in (False, True):
+            label = "Thinking ON" if think else "Thinking OFF"
+            print(f"Q{i} ({cat}) {label} ...", flush=True)
+            try:
+                res, dt = ask(q, think)
+                ch, u = res["choices"][0], res["usage"]
+                rt = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+                f.write(f"## {label}\n- Time {dt:.1f}s | Output {u['completion_tokens']} tokens (reasoning {rt}) | Finish reason {ch['finish_reason']}\n\n")
+                f.write((ch["message"].get("content") or "(no answer)") + "\n\n")
+            except Exception as e:
+                f.write(f"## {label}\n- Error: {e}\n\n")
+            f.flush()
+print("Done. Results saved to qwen4_eval.md")
+```
+
+バックグラウンドで実行し、進捗を表示します。
+
+```bash
+nohup python3 eval_qwen4.py > eval.log 2>&1 &
+```
+
+```bash
+tail -f eval.log
+```
+
+![](../../img/tutorials-images/27.Qwen4-vLLM/12.png)
+
+20 件の回答は全部で約 2 分で終わりました。`Done.` と表示されたら `Ctrl + C` を押します。回答は所要時間とトークン数とともに `qwen4_eval.md` に保存されます。内容を読むには `less qwen4_eval.md` を実行します。
+
+### 3. 結果
+
+| # | 質問 | 思考オフ | 思考オン | 備考 |
+|---|---|---|---|---|
+| 1 | コーディング：最も多く出現する文字 | 一部正解 | 正解 | オフ：関数は正しいが、テストの 1 つが「hello」の「l」を 3 個と想定している（実際は 2 個） |
+| 2 | コーディング：bash ループの説明 | 正解 | 正解 | オンは書き込み中のログなど、より多くの例外ケースを挙げた |
+| 3 | 数学：3 本の管で水槽を満たす | 正解 | 正解 | どちらも 3 時間 |
+| 4 | 数学：年齢の問題 | 正解 | 正解 | どちらも 11 |
+| 5 | 論理：三段論法 | 正解 | 正解 | オンのほうがかなり長い |
+| 6 | 要約：3 項目、各 12 語以内 | 一部正解 | 正解 | オフ：1 項目が 13 語 |
+| 7 | 形式：JSON のみを出力 | 一部正解 | 正解 | オフは JSON を Markdown のコードブロックで囲んだ |
+| 8 | 架空の小説（ハルシネーション確認） | 正解 | 正解 | どちらもこの本を確認できないと答えた。この本と著者は実在しない |
+| 9 | 繁体字中国語：悠遊カードの使い方 | 不正解 | 一部正解 | オフは簡体字と英単語が混ざり、オンは簡体字が 1 文字混ざった |
+| 10 | 繁体字中国語：簡体字の文を書き換える | 正解 | 不正解 | オンは回答の大部分を簡体字で書いた |
+
+思考による時間の増加はわずかでした。思考に使ったトークンは 13〜1,788 で、最も遅い回答でも 27 秒でした。
+
+**注意：** 各質問はランダムサンプリングで 1 回ずつ実行しただけなので、実行ごとに回答が変わることがあります。10 問は抜き取り確認であり、ベンチマークではありません。台湾の繁体字中国語で答えるよう system prompt で指示すると簡体字が減る可能性がありますが、テストはしていません。
+
+### テスト実行でよくある問題
+
+**`tail: cannot open 'eval.log'` と表示される：**
+
+スクリプトがログファイルを作る前に `tail` が実行されました。
+
+**解決方法：** もう一度 `tail -f eval.log` を実行してください。
+
+## パート 8：インスタンスを解放する
+
+作業が終わったら、`My Instances` でインスタンスを解放します。インスタンスは起動している間ずっと課金されます。
+
+**注意：** インスタンスを解放すると、ダウンロードしたモデルも削除されます。次回はもう一度ダウンロードが必要です（約 25 分）。
+
+## お問い合わせ
+
+Glows.ai の利用中に質問やご意見がある場合は、email、Discord、Line からお問い合わせください。
+
+**Email:** [support@glows.ai](mailto:support@glows.ai)
+
+**Discord:** [https://discord.com/invite/glowsai](https://discord.com/invite/glowsai)
+
+**Line:** [https://lin.ee/fHcoDgG](https://lin.ee/fHcoDgG)
