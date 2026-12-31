@@ -1,22 +1,18 @@
 ---
 id: "vm_vs_container_gpu_instance_zh_tw"
-title: "最適合自架 LLM API 的 GPU 雲端"
+title: "VM vs Container GPU 實例：要用 Docker 該選哪一種？"
 date: "2026-12-12 10:00"
 description: "要在雲端 GPU 上跑 Docker Compose、自訂 NVIDIA 驅動或用 sudo？比較 Glows.ai 的 VM 與 Container GPU 實例，建立前就選對類型。"
 tags: ["GPU 雲端", "Docker", "VM", "Container", "教學", "Blog"]
-meta_title: "最適合自架 LLM API 的 GPU 雲端 | VM vs Container"
-meta_description: "最適合自架 LLM API 的 GPU 雲端 — 比較 Glows.ai 的 VM 與 Container，再透過私有 Docker Compose 網路測試一次 DeepSeek API 呼叫。"
+meta_title: "VM vs Container GPU 實例：要用 Docker 該選哪一種？ | Glows.ai"
+meta_description: "要在雲端 GPU 上用 Docker？比較 Glows.ai 的 VM 與 Container 實例，再用 Docker Compose 在 L40S VM 上跑 Ollama 和 Open WebUI。"
 ---
 
-# 最適合自架 LLM API 的 GPU 雲端
-
-如果你的應用程式已經用 Docker Compose 在跑，什麼樣的 GPU 雲端最適合自架 LLM API？
-
-選一台 [Glows.ai GPU VM](https://docs.glows.ai/docs/faqs)，把 Ollama 和 Open WebUI 一起跑起來。Open WebUI 可以透過私有的 Docker 網路呼叫 DeepSeek 模型，Ollama 的 API 則不會暴露在公開網路上。如果只需要單獨的 Ollama 伺服器，就從預先設定好的 Container 映像開始。
-
-## VM vs Container GPU 實例：要用 Docker 該選哪一種？
+# VM vs Container GPU 實例：要用 Docker 該選哪一種？
 
 要在雲端 GPU 上用 Docker，就選 VM。在 Glows.ai 的 VM vs Container GPU 實例選擇中，VM 實例可以跑 Docker 和 Docker Compose、用 systemctl、安裝自訂 NVIDIA 驅動；Container 實例則從預裝好的環境開始，幾乎不用設定。Glows.ai 提供 L40S（48 GB）、RTX 6000 Ada（48 GB）、A100 SXM4（80 GB）、H100（80 GB）等機型，實例類型在建立實例時就決定。
+
+想用 Docker Compose 自架 LLM API，就選一台 [Glows.ai GPU VM](https://docs.glows.ai/docs/faqs)，把 Ollama 和 Open WebUI 一起跑起來。Open WebUI 可以透過私有的 Docker 網路呼叫 DeepSeek 模型，Ollama 的 API 則不會暴露在公開網路上。如果只需要單獨的 Ollama 伺服器，就從預先設定好的 Container 映像開始。
 
 這篇寫給需要在 GPU 伺服器上跑 docker compose、自訂 NVIDIA 驅動或用 sudo，或在 Container 實例碰到權限限制的工程師。內容包含在 L40S VM 上跑 Docker Compose 的完整流程、最常遇到的三個坑，以及什麼情況下 Container 仍是更合適的 VM vs Container GPU 實例選擇。Glows.ai 實例按秒計費、沒有最低租用時間，開一台 VM 測幾分鐘，就只付那幾分鐘。
 
